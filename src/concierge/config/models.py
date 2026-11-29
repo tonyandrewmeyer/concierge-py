@@ -299,9 +299,26 @@ class SnapConfig(_ConfigBase):
 
 
 @dataclass
-class HostConfig(_ConfigBase):
-    """Configuration for host packages and snaps."""
+class RepositoryConfig(_ConfigBase):
+    """A third-party apt repository to add to the host.
 
+    Either `ppa` (a Launchpad PPA in the form "user/name") is set on its own, or the
+    repository is given by `url`, `key` (an HTTPS URL to an ASCII-armored signing key),
+    `components` and, optionally, `suite`, which defaults to the host's release codename.
+    """
+
+    ppa: str = ""
+    url: str = ""
+    key: str = ""
+    suite: str = ""
+    components: list[str] = field(default_factory=list)
+
+
+@dataclass
+class HostConfig(_ConfigBase):
+    """Configuration for host repositories, packages and snaps."""
+
+    repositories: dict[str, RepositoryConfig] = field(default_factory=dict)
     packages: list[str] = field(default_factory=list)
     snaps: dict[str, SnapConfig] = field(default_factory=dict)
 

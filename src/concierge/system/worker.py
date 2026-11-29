@@ -25,8 +25,8 @@ class Worker(Protocol):
         """Read a file from the filesystem."""
         ...
 
-    async def write_file(self, filepath: Path, contents: bytes) -> None:
-        """Write contents to a file."""
+    async def write_file(self, filepath: Path, contents: bytes, mode: int = 0o600) -> None:
+        """Write contents to a file with the given permissions."""
         ...
 
     async def mkdir_all(self, dirpath: Path) -> None:
