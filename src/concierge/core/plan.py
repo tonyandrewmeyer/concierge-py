@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 from concierge.core.logging import get_logger
 from concierge.juju.handler import JujuHandler
 from concierge.packages.deb_handler import DebHandler
+from concierge.packages.repo_handler import RepoHandler, validate_repository
 from concierge.packages.snap_handler import SnapHandler
 from concierge.providers.factory import SUPPORTED_PROVIDERS, create_provider
 from concierge.system.models import Snap
@@ -87,6 +88,27 @@ def _validate_controller_names(plan: Plan) -> None:
                 f"the controller name {name!r}"
             )
         seen[name] = provider.name()
+
+
+def _validate_repositories(plan: Plan) -> None:
+    """Check the configured apt repositories before anything is installed.
+
+    The repository handler runs alongside the snap handler, so a bad repository found
+    only when it is added would leave the snaps half-prepared.
+
+    Raises:
+        ValueError: If a repository is invalid
+    """
+    for name in sorted(plan.config.host.repositories):
+        validate_repository(name, plan.config.host.repositories[name])
+
+
+async def _do_in_order(first: Executable, second: Executable, action: str) -> None:
+    """Run an action on two executables, reversing their order on restore."""
+    if action == "restore":
+        first, second = second, first
+    await do_action(first, action)
+    await do_action(second, action)
 
 
 class Plan:
@@ -182,10 +204,13 @@ class Plan:
             skip_refresh_if_current=self.config.overrides.skip_snap_refresh,
         )
         deb_handler = DebHandler(self.system, self.debs)
+        repo_handler = RepoHandler(self.system, self.config.host.repositories)
 
+        # Repositories are added before the debs that may come from them are
+        # installed, and removed only after those debs are.
         await asyncio.gather(
             do_action(snap_handler, action),
-            do_action(deb_handler, action),
+            _do_in_order(repo_handler, deb_handler, action),
         )
 
         # Prepare/restore providers concurrently
@@ -207,3 +232,4 @@ class Plan:
             Exception: If validation fails
         """
         _validate_controller_names(self)
+        _validate_repositories(self)
