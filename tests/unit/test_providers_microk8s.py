@@ -154,6 +154,7 @@ class TestMicroK8sChannel:
             "_install",
             "_init",
             "_configure_image_registry",
+            "_configure_image_registries",
             "_enable_addons",
             "_enable_non_root_user_control",
             "_setup_kubectl",
