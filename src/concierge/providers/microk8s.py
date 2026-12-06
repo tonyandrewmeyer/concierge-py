@@ -1,5 +1,6 @@
 """MicroK8s provider implementation."""
 
+import asyncio
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -7,7 +8,8 @@ from concierge.core.logging import get_logger
 from concierge.packages.snap_handler import SnapHandler
 from concierge.providers.base import default_controller_name, installed_channel
 from concierge.providers.registry import build_hosts_toml
-from concierge.system.command import Command
+from concierge.system.command import Command, CommandError
+from concierge.system.dryrun import is_dry_run
 from concierge.system.helpers import run_with_retries, write_home_file
 from concierge.system.models import Snap
 
@@ -20,6 +22,47 @@ logger = get_logger(__name__)
 # The channel from which MicroK8s is installed, if it is not already installed
 # and the latest strict version cannot be determined.
 DEFAULT_MICROK8S_CHANNEL = "1.32-strict/stable"
+
+# The example range from MicroK8s' own metallb addon prompt. Clients on the
+# same machine (and pods) reach a LoadBalancer address in it without it
+# existing on any real network, which is all CI needs. Reaching one from
+# another machine needs a free range on that machine's LAN instead.
+FALLBACK_METALLB_IP_RANGE = "10.64.140.43-10.64.140.49"
+
+# The throwaway LoadBalancer Service created to check that MetalLB hands out
+# addresses.
+METALLB_CHECK_SERVICE = "concierge-metallb-check"
+
+# Module-level so that tests don't have to wait.
+METALLB_CHECK_TIMEOUT = 3 * 60.0
+METALLB_CHECK_INTERVAL = 5.0
+
+# The rules the upstream MetalLB v0.15.3 metallb-native.yaml has for
+# ConfigurationStates, which the MicroK8s 1.36 addon's ClusterRoles lack.
+_METALLB_CONTROLLER_PATCH = (
+    "["
+    '{"op":"add","path":"/rules/-","value":{"apiGroups":["metallb.io"],'
+    '"resources":["configurationstates"],'
+    '"verbs":["create","delete","get","list","patch","update","watch"]}},'
+    '{"op":"add","path":"/rules/-","value":{"apiGroups":["metallb.io"],'
+    '"resources":["configurationstates/status"],"verbs":["get","patch","update"]}}'
+    "]"
+)
+_METALLB_SPEAKER_PATCH = (
+    "["
+    '{"op":"add","path":"/rules/-","value":{"apiGroups":["metallb.io"],'
+    '"resources":["configurationstates","configurationstates/status"],"verbs":["*"]}}'
+    "]"
+)
+
+
+def _kubectl(*args: str, read_only: bool = False) -> Command:
+    """Build a kubectl command against MicroK8s.
+
+    This uses "microk8s kubectl" because the user's kubeconfig isn't written
+    until after the addons are enabled.
+    """
+    return Command(executable="microk8s", args=["kubectl", *args], read_only=read_only)
 
 
 async def compute_default_channel(system: Worker) -> str:
@@ -65,6 +108,12 @@ class MicroK8s:
         self._bootstrap_constraints = config.providers.microk8s.bootstrap_constraints
         self.addons = config.providers.microk8s.addons
         self._image_registry = config.providers.microk8s.image_registry
+        self.metallb_ip_range = (
+            config.overrides.metallb_ip_range or config.providers.microk8s.metallb_ip_range
+        )
+        # The override also replaces a range given in the addons list
+        # ("metallb:<range>"), the way the channel overrides replace a configured channel.
+        self._metallb_ip_range_forced = bool(config.overrides.metallb_ip_range)
         self._skip_snap_refresh = config.overrides.skip_snap_refresh
 
         # The channel MicroK8s is installed from: the one requested in the
@@ -206,15 +255,209 @@ class MicroK8s:
         Raises:
             Exception: If addon enabling fails
         """
+        metallb = False
         for addon in self.addons:
             enable_arg = addon
 
-            # Special handling for metallb addon
-            if addon == "metallb":
-                enable_arg = "metallb:10.64.140.43-10.64.140.49"
+            # MetalLB needs a range to hand out.
+            is_metallb = addon == "metallb" or addon.startswith("metallb:")
+            if addon == "metallb" or (is_metallb and self._metallb_ip_range_forced):
+                enable_arg = f"metallb:{self.metallb_ip_range or FALLBACK_METALLB_IP_RANGE}"
+            metallb = metallb or is_metallb
 
             cmd = Command(executable="microk8s", args=["enable", enable_arg])
             await run_with_retries(self.system, cmd, 5 * 60 * 1000)  # 5 minutes in ms
+
+        if not metallb:
+            return
+
+        try:
+            await self._patch_metallb_rbac()
+        except Exception as e:
+            raise RuntimeError(f"failed to work around the MetalLB RBAC bug: {e}") from e
+
+        await self._check_metallb()
+
+    async def _patch_metallb_rbac(self) -> None:
+        """Add the ConfigurationState permissions missing from the MicroK8s 1.36 metallb addon.
+
+        Without them, once the rbac addon is on, MetalLB never assigns an address.
+        Nothing is done if the CRD doesn't exist or the controller already has the
+        permissions.
+
+        Remove once https://github.com/canonical/microk8s-core-addons/issues/405
+        is fixed in every MicroK8s channel concierge installs.
+        """
+        # There is no cluster to patch in a dry run, and the patch would only print.
+        if is_dry_run(self.system):
+            return
+
+        crd = _kubectl(
+            "get",
+            "crd",
+            "configurationstates.metallb.io",
+            "--ignore-not-found",
+            "-o",
+            "name",
+            read_only=True,
+        )
+        try:
+            output = await self.system.run(crd)
+        except CommandError as e:
+            raise RuntimeError(f"failed to look up the MetalLB ConfigurationState CRD: {e}") from e
+        if not output.strip():
+            # An older addon without the CRD has nothing to patch.
+            return
+
+        # Ask as the controller rather than reading its ClusterRole, because the
+        # answer is also "yes" when the rbac addon is off and nothing is enforced.
+        can_i = _kubectl(
+            "auth",
+            "can-i",
+            "list",
+            "configurationstates.metallb.io",
+            "--as=system:serviceaccount:metallb-system:controller",
+            "-n",
+            "metallb-system",
+            read_only=True,
+        )
+        error: CommandError | None = None
+        try:
+            answer = (await self.system.run(can_i)).decode(errors="replace").strip()
+        except CommandError as e:
+            # kubectl exits non-zero when the answer is "no".
+            answer = e.output.strip()
+            error = e
+        if answer == "yes":
+            return
+        if answer != "no":
+            raise RuntimeError(f"failed to check the MetalLB controller's permissions: {error}")
+
+        logger.info("Patching the MetalLB ClusterRoles for microk8s-core-addons#405")
+
+        for cmd in (
+            _kubectl(
+                "patch",
+                "clusterrole",
+                "metallb-system:controller",
+                "--type=json",
+                "-p",
+                _METALLB_CONTROLLER_PATCH,
+            ),
+            _kubectl(
+                "patch",
+                "clusterrole",
+                "metallb-system:speaker",
+                "--type=json",
+                "-p",
+                _METALLB_SPEAKER_PATCH,
+            ),
+            _kubectl("-n", "metallb-system", "rollout", "restart", "deployment/controller"),
+            _kubectl("-n", "metallb-system", "rollout", "restart", "daemonset/speaker"),
+            _kubectl(
+                "-n",
+                "metallb-system",
+                "rollout",
+                "status",
+                "deployment/controller",
+                "--timeout=180s",
+            ),
+            _kubectl(
+                "-n", "metallb-system", "rollout", "status", "daemonset/speaker", "--timeout=180s"
+            ),
+        ):
+            await self.system.run(cmd)
+
+    async def _check_metallb(self) -> None:
+        """Create a throwaway LoadBalancer Service and wait for MetalLB to give it an address.
+
+        Checking that the address pool exists isn't enough: the addon already
+        retries until it does, and a controller that can't run leaves the pool in
+        place but never assigns from it.
+        """
+        delete = _kubectl(
+            "-n", "default", "delete", "service", METALLB_CHECK_SERVICE, "--ignore-not-found"
+        )
+        # Delete first as well, in case an interrupted run left the Service behind.
+        try:
+            await self.system.run(delete)
+        except CommandError as e:
+            raise RuntimeError(f"failed to delete an old MetalLB check Service: {e}") from e
+
+        create = _kubectl(
+            "-n",
+            "default",
+            "create",
+            "service",
+            "loadbalancer",
+            METALLB_CHECK_SERVICE,
+            "--tcp=80:80",
+        )
+        try:
+            await self.system.run(create)
+        except CommandError as e:
+            raise RuntimeError(
+                f"failed to create a LoadBalancer Service to check MetalLB: {e}"
+            ) from e
+
+        try:
+            await self._wait_for_metallb_address()
+        except BaseException:
+            # The original failure matters more than one deleting the Service.
+            try:
+                await self.system.run(delete)
+            except CommandError as e:
+                logger.warning("Failed to delete the MetalLB check Service", error=str(e))
+            raise
+
+        try:
+            await self.system.run(delete)
+        except CommandError as e:
+            raise RuntimeError(f"failed to delete the MetalLB check Service: {e}") from e
+
+    async def _wait_for_metallb_address(self) -> None:
+        """Wait for MetalLB to give the check Service an address."""
+        # Nothing was created in a dry run, so there is no address to wait for.
+        if is_dry_run(self.system):
+            return
+
+        get = _kubectl(
+            "-n",
+            "default",
+            "get",
+            "service",
+            METALLB_CHECK_SERVICE,
+            "-o",
+            "jsonpath={.status.loadBalancer.ingress[0].ip}",
+            read_only=True,
+        )
+
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + METALLB_CHECK_TIMEOUT
+        while True:
+            try:
+                address = (await self.system.run(get)).decode(errors="replace").strip()
+            except CommandError:
+                address = ""
+            if address:
+                logger.info("MetalLB assigned a LoadBalancer address", address=address)
+                return
+            if loop.time() >= deadline:
+                break
+            await asyncio.sleep(METALLB_CHECK_INTERVAL)
+
+        logs = _kubectl(
+            "-n", "metallb-system", "logs", "deployment/controller", "--tail=20", read_only=True
+        )
+        try:
+            log_output = (await self.system.run(logs)).decode(errors="replace").strip()
+        except CommandError as e:
+            log_output = e.output.strip()
+
+        raise RuntimeError(
+            "MetalLB did not assign an address to a LoadBalancer Service within "
+            f"{METALLB_CHECK_TIMEOUT:g}s; controller log:\n{log_output}"
+        )
 
     async def _enable_non_root_user_control(self) -> None:
         """Enable non-root user to control MicroK8s.

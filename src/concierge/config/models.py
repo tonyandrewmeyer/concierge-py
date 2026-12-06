@@ -157,6 +157,7 @@ class ConfigOverrides(_ConfigBase):
     juju_revision: str = ""
     k8s_channel: str = ""
     microk8s_channel: str = ""
+    metallb_ip_range: str = ""
     lxd_channel: str = ""
     charmcraft_channel: str = ""
     snapcraft_channel: str = ""
@@ -228,6 +229,10 @@ class MicroK8sConfig(_ConfigBase):
     controller_name: str = field(default="", metadata=_alias("controller-name"))
     channel: str = ""
     addons: list[str] = field(default_factory=list)
+    # The range a bare "metallb" addon entry is enabled with: "<start>-<end>", a
+    # CIDR, or a comma-separated list of either. Empty means the example range
+    # from MicroK8s' own metallb prompt.
+    metallb_ip_range: str = field(default="", metadata=_alias("metallb-ip-range"))
     image_registry: ImageRegistryConfig = field(
         default_factory=ImageRegistryConfig, metadata=_alias("image-registry")
     )

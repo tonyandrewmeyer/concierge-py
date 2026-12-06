@@ -83,6 +83,7 @@ the environment variable version will always take precedent. The equivalents are
 |     `--juju-revision`      |     `CONCIERGE_JUJU_REVISION`      |
 |      `--k8s-channel`       |      `CONCIERGE_K8S_CHANNEL`       |
 |    `--microk8s-channel`    |    `CONCIERGE_MICROK8S_CHANNEL`    |
+|    `--metallb-ip-range`    |    `CONCIERGE_METALLB_IP_RANGE`    |
 |      `--lxd-channel`       |      `CONCIERGE_LXD_CHANNEL`       |
 |   `--charmcraft-channel`   |   `CONCIERGE_CHARMCRAFT_CHANNEL`   |
 |   `--snapcraft-channel`    |   `CONCIERGE_SNAPCRAFT_CHANNEL`    |
@@ -184,6 +185,10 @@ providers:
     # (Optional): MicroK8s addons to enable.
     addons:
       - <addon>[:<params>]
+    # (Optional): IP range for a bare "metallb" addon entry: "<start>-<end>", a CIDR, or a
+    # comma-separated list of either. Defaults to 10.64.140.43-10.64.140.49. The
+    # --metallb-ip-range flag also replaces a range given as "metallb:<range>".
+    metallb-ip-range: <range>
 
   # (Optional) K8s provider configuration.
   k8s:

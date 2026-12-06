@@ -189,6 +189,7 @@ def get_env_overrides() -> ConfigOverrides:
         juju_revision=get_str("juju_revision"),
         k8s_channel=get_str("k8s_channel"),
         microk8s_channel=get_str("microk8s_channel"),
+        metallb_ip_range=get_str("metallb_ip_range"),
         lxd_channel=get_str("lxd_channel"),
         charmcraft_channel=get_str("charmcraft_channel"),
         snapcraft_channel=get_str("snapcraft_channel"),
