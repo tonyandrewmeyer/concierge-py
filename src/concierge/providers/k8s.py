@@ -1,20 +1,44 @@
 """Kubernetes (k8s) provider implementation."""
 
 import asyncio
+import shutil
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from concierge.config.models import ConciergeConfig
+import yaml
+
 from concierge.core.logging import get_logger
 from concierge.packages.deb_handler import DebHandler
 from concierge.packages.snap_handler import SnapHandler
+from concierge.providers.base import default_controller_name
+from concierge.providers.registry import (
+    build_hosts_toml,
+    has_registry_auth,
+    registry_auth_configs,
+    remove_registry_mirrors,
+    validate_registries,
+    write_registry_mirrors,
+)
 from concierge.system.command import Command, CommandError
+from concierge.system.helpers import run_with_retries, write_home_file
 from concierge.system.models import Snap
-from concierge.system.worker import Worker
+
+if TYPE_CHECKING:
+    from concierge.config.models import ConciergeConfig, RegistryConfig
+    from concierge.system.worker import Worker
 
 logger = get_logger(__name__)
 
+# The default channel from which K8s is installed, if it is not already installed.
+# This is the latest Canonical Kubernetes LTS release.
 DEFAULT_K8S_CHANNEL = "1.32-classic/stable"
+
+# This is under the snap's common directory so that a strictly confined k8s can
+# read it too. It is removed as soon as bootstrap has run, because it holds the
+# registry credentials.
+K8S_BOOTSTRAP_CONFIG_PATH = Path("/var/snap/k8s/common/concierge-bootstrap.yaml")
+
+K8S_HOSTS_DIR = Path("/etc/containerd/hosts.d")
 
 
 class K8s:
@@ -33,21 +57,27 @@ class K8s:
         """
         self.system = system
         self._bootstrap = config.providers.k8s.bootstrap
+        self._controller_name = config.providers.k8s.controller_name
         self._model_defaults = config.providers.k8s.model_defaults
         self._bootstrap_constraints = config.providers.k8s.bootstrap_constraints
         self.features = config.providers.k8s.features
+        self._image_registry = config.providers.k8s.image_registry
+        self._image_registries = config.providers.k8s.image_registries
+        self._skip_snap_refresh = config.overrides.skip_snap_refresh
 
-        # Determine channel with precedence: override > config > default
-        if config.overrides.k8s_channel:
-            self.channel = config.overrides.k8s_channel
-        elif config.providers.k8s.channel:
-            self.channel = config.providers.k8s.channel
-        else:
-            self.channel = DEFAULT_K8S_CHANNEL
+        # The requested channel, with precedence: override > config. Without
+        # one, a fresh install uses the default and an existing install stays on
+        # the channel it is tracking, whatever `self.channel` says.
+        requested = config.overrides.k8s_channel or config.providers.k8s.channel
+        self.channel = requested or DEFAULT_K8S_CHANNEL
 
         self.debs = ["iptables"]
         self.snaps = [
-            Snap(name="k8s", channel=self.channel),
+            Snap(
+                name="k8s",
+                channel=requested,
+                default_channel="" if requested else DEFAULT_K8S_CHANNEL,
+            ),
             Snap(name="kubectl", channel="stable"),
         ]
 
@@ -58,6 +88,9 @@ class K8s:
             Exception: If preparation fails
         """
         await self._install()
+        await self._deconflict_firewall()
+        await self._configure_image_registry()
+        await self._configure_image_registries()
         await self._init()
         await self._configure_features()
         await self._setup_kubectl()
@@ -74,7 +107,13 @@ class K8s:
         await snap_handler.restore()
 
         # Remove kubeconfig
-        await self.system.remove_all_home(Path(".kube"))
+        await self.system.remove_path(self.system.home_dir() / ".kube")
+
+        await self._restore_image_registry()
+        await self._restore_image_registries()
+
+        # Restore containerd if we stopped it during prepare
+        await self._restore_containerd()
 
         logger.info("Removed provider", provider=self.name())
 
@@ -85,6 +124,10 @@ class K8s:
     def bootstrap(self) -> bool:
         """Check if bootstrap is enabled."""
         return self._bootstrap
+
+    def controller_name(self) -> str:
+        """Get the name of the Juju controller bootstrapped on this provider."""
+        return self._controller_name or default_controller_name(self.name())
 
     def cloud_name(self) -> str:
         """Get the Juju cloud name."""
@@ -127,11 +170,27 @@ class K8s:
 
         async def install_snaps() -> None:
             """Install k8s and kubectl snaps."""
-            snap_handler = SnapHandler(self.system, self.snaps)
+            snap_handler = SnapHandler(
+                self.system, self.snaps, skip_refresh_if_current=self._skip_snap_refresh
+            )
             await snap_handler.prepare()
 
         # Run installations concurrently
         await asyncio.gather(install_iptables(), install_snaps())
+
+    async def _deconflict_firewall(self) -> None:
+        """Ensure that K8s pods can reach the network through the host.
+
+        Docker sets the iptables FORWARD chain's default policy to DROP, which
+        blocks pod traffic (including DNS lookups from CoreDNS) leaving the
+        host. Only the policy is changed: unlike the LXD provider, the chain is
+        not flushed, so any rules K8s or Docker have added are kept.
+
+        Raises:
+            CommandError: If the iptables policy cannot be set
+        """
+        cmd = Command(executable="iptables", args=["-P", "FORWARD", "ACCEPT"])
+        await self.system.run(cmd)
 
     async def _init(self) -> None:
         """Initialize K8s cluster.
@@ -141,14 +200,56 @@ class K8s:
         Raises:
             Exception: If initialization fails
         """
-        # Bootstrap if cluster not already created
+        # Bootstrap if cluster not already created. Only touch pre-existing
+        # containerd state when we actually need to bootstrap k8s ourselves:
+        # if k8s is already bootstrapped, /run/containerd belongs to it and
+        # must be left alone for concierge to be idempotent.
         if await self._needs_bootstrap():
-            cmd = Command(executable="k8s", args=["bootstrap"])
-            await self.system.run_with_retries(cmd, 5 * 60 * 1000)  # 5 minutes in ms
+            await self._handle_existing_containerd()
+            await self._bootstrap_cluster()
+        elif has_registry_auth(self._image_registries):
+            # k8s only takes extra containerd config at bootstrap (or join), so
+            # credentials can't be changed on a cluster that already exists.
+            logger.warning(
+                "K8s is already bootstrapped; image-registries credentials are only applied "
+                "at bootstrap, so any changes since then are not applied"
+            )
 
         # Wait for cluster to be ready
         cmd = Command(executable="k8s", args=["status", "--wait-ready", "--timeout", "270s"])
-        await self.system.run_with_retries(cmd, 5 * 60 * 1000)  # 5 minutes in ms
+        await run_with_retries(self.system, cmd, 5 * 60 * 1000)  # 5 minutes in ms
+
+    async def _bootstrap_cluster(self) -> None:
+        """Run `k8s bootstrap`, passing any image-registries credentials in a config file.
+
+        A config file replaces k8s's default bootstrap config, so it also enables the
+        features that a plain bootstrap does.
+        """
+        if not has_registry_auth(self._image_registries):
+            cmd = Command(executable="k8s", args=["bootstrap"])
+            await run_with_retries(self.system, cmd, 5 * 60 * 1000)  # 5 minutes in ms
+            return
+
+        contents = build_k8s_bootstrap_config(self._image_registries)
+        await self.system.write_file(K8S_BOOTSTRAP_CONFIG_PATH, contents)
+        try:
+            cmd = Command(
+                executable="k8s", args=["bootstrap", "--file", str(K8S_BOOTSTRAP_CONFIG_PATH)]
+            )
+            await run_with_retries(self.system, cmd, 5 * 60 * 1000)  # 5 minutes in ms
+        finally:
+            await self._remove_bootstrap_config()
+
+    async def _remove_bootstrap_config(self) -> None:
+        """Remove the bootstrap config file, which holds registry credentials."""
+        try:
+            await self.system.remove_path(K8S_BOOTSTRAP_CONFIG_PATH)
+        except Exception as e:
+            logger.warning(
+                "Failed to remove bootstrap config",
+                path=str(K8S_BOOTSTRAP_CONFIG_PATH),
+                error=str(e),
+            )
 
     async def _needs_bootstrap(self) -> bool:
         """Check if the cluster needs to be bootstrapped.
@@ -184,10 +285,10 @@ class K8s:
 
             # Enable the feature
             cmd = Command(executable="k8s", args=["enable", feature_name])
-            await self.system.run_with_retries(cmd, 5 * 60 * 1000)  # 5 minutes in ms
+            await run_with_retries(self.system, cmd, 5 * 60 * 1000)  # 5 minutes in ms
 
     async def _setup_kubectl(self) -> None:
-        """Setup kubectl configuration for K8s.
+        """Set up kubectl configuration for K8s.
 
         Raises:
             Exception: If kubectl setup fails
@@ -197,4 +298,147 @@ class K8s:
         result = await self.system.run(cmd)
 
         # Write to .kube/config
-        await self.system.write_home_file(Path(".kube/config"), result)
+        await write_home_file(self.system, Path(".kube/config"), result)
+
+    async def _handle_existing_containerd(self) -> None:
+        """Handle pre-existing containerd installations.
+
+        Canonical K8s recommends installing on a clean machine. However, some
+        environments (e.g., GitHub runners) have an existing containerd service.
+        This stops the service and removes /run/containerd to allow k8s to
+        bootstrap successfully.
+        """
+        # Check if containerd service is active
+        try:
+            cmd = Command(executable="systemctl", args=["is-active", "containerd.service"])
+            output = await self.system.run(cmd)
+            is_active = output.decode().strip() == "active"
+        except CommandError:
+            # Service doesn't exist or other error - nothing to do
+            logger.debug("Containerd service is not active or does not exist")
+            return
+
+        if is_active:
+            logger.debug("Containerd service is active, stopping it")
+            try:
+                cmd = Command(executable="systemctl", args=["stop", "containerd.service"])
+                await self.system.run(cmd)
+                logger.debug("Successfully stopped containerd service")
+            except CommandError as e:
+                logger.warning("Failed to stop containerd service", error=str(e))
+
+        # Remove /run/containerd directory
+        containerd_path = Path("/run/containerd")
+        if containerd_path.exists():
+            logger.debug("Removing /run/containerd directory")
+            try:
+                shutil.rmtree(containerd_path)
+                logger.debug("Successfully removed /run/containerd directory")
+            except OSError as e:
+                logger.warning("Failed to remove /run/containerd directory", error=str(e))
+
+    async def _configure_image_registry(self) -> None:
+        """Configure an image registry mirror for K8s."""
+        if not self._image_registry.url:
+            return
+
+        logger.info("Configuring image registry", url=self._image_registry.url)
+
+        hosts_dir = "/etc/containerd/hosts.d/docker.io"
+        cmd = Command(executable="mkdir", args=["-p", hosts_dir])
+        await self.system.run(cmd)
+
+        hosts_config = build_hosts_toml(self._image_registry)
+        hosts_path = f"{hosts_dir}/hosts.toml"
+        cmd = Command(
+            executable="bash",
+            args=["-c", f"cat > {hosts_path} << 'HOSTS_EOF'\n{hosts_config}HOSTS_EOF"],
+        )
+        await self.system.run(cmd)
+
+    async def _restore_image_registry(self) -> None:
+        """Remove the containerd hosts.d configuration written during prepare.
+
+        The k8s snap uses host paths under `/etc/containerd/hosts.d/` that are
+        not cleared when the snap is removed, so credentials embedded in
+        `hosts.toml` would otherwise persist on disk after `concierge restore`.
+        Failures are logged as warnings — restore has already done the heavy
+        lifting and we should not fail it over a stray file.
+        """
+        if not self._image_registry.url:
+            return
+
+        hosts_dir = Path("/etc/containerd/hosts.d/docker.io")
+        logger.debug("Removing image registry configuration", path=str(hosts_dir))
+        try:
+            await self.system.remove_path(hosts_dir)
+        except Exception as e:
+            logger.warning(
+                "Failed to remove image registry configuration",
+                path=str(hosts_dir),
+                error=str(e),
+            )
+
+    async def _configure_image_registries(self) -> None:
+        """Validate the image-registries entries and write a hosts.toml for each mirror.
+
+        Credentials are applied at bootstrap, in `_bootstrap_cluster`.
+        """
+        if not self._image_registries:
+            return
+
+        validate_registries(self._image_registries, self._image_registry)
+        await write_registry_mirrors(self.system, K8S_HOSTS_DIR, self._image_registries)
+
+    async def _restore_image_registries(self) -> None:
+        """Remove the image-registries mirror directories and the bootstrap config.
+
+        The bootstrap config is normally removed straight after bootstrap, but an
+        interrupted run could leave it behind. The k8s snap's remove hook deletes the
+        credentials that bootstrap copied into containerd's config.toml.
+        """
+        await remove_registry_mirrors(self.system, K8S_HOSTS_DIR, self._image_registries)
+
+        if has_registry_auth(self._image_registries):
+            await self._remove_bootstrap_config()
+
+    async def _restore_containerd(self) -> None:
+        """Restore containerd service if it was stopped during prepare."""
+        # Check if containerd service exists
+        try:
+            cmd = Command(executable="systemctl", args=["cat", "containerd.service"])
+            await self.system.run(cmd)
+        except CommandError:
+            # Service doesn't exist - nothing to restore
+            return
+
+        # Restart the service
+        logger.debug("Restarting containerd service")
+        try:
+            cmd = Command(executable="systemctl", args=["start", "containerd.service"])
+            await self.system.run(cmd)
+            logger.debug("Successfully restarted containerd service")
+        except CommandError as e:
+            logger.warning("Failed to restart containerd service", error=str(e))
+
+
+def build_k8s_bootstrap_config(registries: list[RegistryConfig]) -> bytes:
+    """Build a `k8s bootstrap --file` config that adds containerd registry credentials.
+
+    The config also enables the same features as a plain `k8s bootstrap`, because a
+    config file replaces the defaults.
+    """
+    # Each feature gets its own mapping, because PyYAML writes a mapping that is
+    # shared as an anchor and aliases, which k8s may not accept.
+    features = ("network", "dns", "gateway", "local-storage")
+    bootstrap_config = {
+        "cluster-config": {feature: {"enabled": True} for feature in features},
+        "extra-node-containerd-config": {
+            "plugins": {
+                "io.containerd.grpc.v1.cri": {
+                    "registry": {"configs": registry_auth_configs(registries)},
+                },
+            },
+        },
+    }
+    return yaml.safe_dump(bootstrap_config, sort_keys=True).encode()

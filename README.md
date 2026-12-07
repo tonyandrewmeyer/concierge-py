@@ -7,7 +7,7 @@
   <!--
   <a href="https://snapcraft.io/concierge"><img src="https://snapcraft.io/concierge/badge.svg" alt="Snap Status"></a>
   -->
-  <a href="https://github.com/tonyandrewmeyer/concierge-py/actions/workflows/release.yaml"><img src="https://github.com/tonyandrewmeyer/concierge-py/actions/workflows/release.yaml/badge.svg"></a>
+  <a href="https://github.com/tonyandrewmeyer/concierge-py/actions/workflows/release.yaml"><img src="https://github.com/tonyandrewmeyer/concierge-py/actions/workflows/publish.yaml/badge.svg"></a>
 </p>
 
 [`concierge`](https://github.com/canonical/concierge) is an opinionated utility for provisioning charm development and testing machines. `concierge-py` is a reimplementation (vibespiled) in Python.
@@ -28,19 +28,22 @@ removed.
 
 ## Installation
 
-The easiest way to consume `concierge-py` is using [`uv`](https://docs.astral.sh/uv/):
+The package is published to PyPI as `charm-concierge`. The easiest way to use it is with [`uvx`](https://docs.astral.sh/uv/):
 
 ```shell
-sudo uvx concierge-py
+sudo uvx charm-concierge prepare
 ```
 
-Or, you can install concierge with the `uv` install command:
+For repeated use, install it permanently with `uv tool install`:
 
 ```shell
-uv tool install concierge-py
+uv tool install charm-concierge
+sudo concierge prepare
 ```
 
-Or you can clone, build and run like so:
+Note: The PyPI package name is `charm-concierge`, but the command is `concierge` (both `concierge` and `charm-concierge` commands are available).
+
+Alternatively, you can clone and run from source:
 
 ```shell
 git clone https://github.com/tonyandrewmeyer/concierge-py
@@ -77,6 +80,7 @@ the environment variable version will always take precedent. The equivalents are
 | :------------------------: | :--------------------------------: |
 |      `--disable-juju`      |      `CONCIERGE_DISABLE_JUJU`      |
 |      `--juju-channel`      |      `CONCIERGE_JUJU_CHANNEL`      |
+|     `--juju-revision`      |     `CONCIERGE_JUJU_REVISION`      |
 |      `--k8s-channel`       |      `CONCIERGE_K8S_CHANNEL`       |
 |    `--microk8s-channel`    |    `CONCIERGE_MICROK8S_CHANNEL`    |
 |      `--lxd-channel`       |      `CONCIERGE_LXD_CHANNEL`       |
@@ -86,6 +90,7 @@ the environment variable version will always take precedent. The equivalents are
 | `--google-credential-file` | `CONCIERGE_GOOGLE_CREDENTIAL_FILE` |
 |      `--extra-snaps`       |      `CONCIERGE_EXTRA_SNAPS`       |
 |       `--extra-debs`       |       `CONCIERGE_EXTRA_DEBS`       |
+|   `--skip-snap-refresh`    |   `CONCIERGE_SKIP_SNAP_REFRESH`    |
 
 ### Command Examples
 
@@ -111,13 +116,13 @@ sudo concierge prepare -p dev
 
 `concierge` comes with a number of presets that are likely to serve most charm development needs:
 
-| Preset Name | Included                                                                  |
-| :---------: | :------------------------------------------------------------------------ |
-|  `crafts`   | `lxd`, `snapcraft`, `charmcraft`, `rockcraft`                             |
-|    `dev`    | `juju`, `k8s`, `lxd`, `snapcraft`, `charmcraft`, `rockcraft`, `jhack`     |
-|    `k8s`    | `juju`, `k8s`, `lxd`, `rockcraft`, `charmcraft`                           |
-| `microk8s`  | `juju`, `microk8s`, `lxd`, `rockcraft`, `charmcraft`                      |
-|  `machine`  | `juju`, `lxd`, `snapcraft`, `charmcraft`                                  |
+| Preset Name | Included                                                                           |
+| :---------: | :--------------------------------------------------------------------------------- |
+|  `crafts`   | `lxd`, `snapcraft`, `charmcraft`, `rockcraft`                                      |
+|    `dev`    | `juju`, `k8s`, `lxd`, `snapcraft`, `charmcraft`, `rockcraft`, `jhack`, `astral-uv` |
+|    `k8s`    | `juju`, `k8s`, `lxd`, `rockcraft`, `charmcraft`                                    |
+| `microk8s`  | `juju`, `microk8s`, `lxd`, `rockcraft`, `charmcraft`                               |
+|  `machine`  | `juju`, `lxd`, `snapcraft`, `charmcraft`                                           |
 
 Note that in the `microk8s`/`k8s` presets, while `lxd` is installed, it is not bootstrapped. It is
 installed and initialised with enough config such that `charmcraft` can use it as a build backend.
@@ -139,6 +144,10 @@ juju:
   disable: true | false
   # (Optional): Channel from which to install Juju.
   channel: <channel>
+  # (Optional): Snap revision from which to install Juju (e.g. "31429"). When
+  # combined with `channel`, snap installs the specified revision and the
+  # channel is only used for tracking after install.
+  revision: <revision>
   # (Optional): Juju agent version to use when bootstrapping (e.g. "3.6.11").
   agent-version: <version>
   # (Optional): A map of model-defaults to set when bootstrapping *all* Juju controllers.
@@ -159,17 +168,34 @@ providers:
     enable: true | false
     # (Optional) Whether or not to bootstrap a controller onto MicroK8s.
     bootstrap: true | false
+    # (Optional) Name of the Juju controller to bootstrap. Defaults to concierge-<provider>.
+    # Must match ^[a-z0-9]+[a-z0-9-]*$ and be unique across bootstrapped providers.
+    controller-name: <name>
     # (Optional): A map of model-defaults to set when bootstrapping the Juju controller.
     model-defaults:
       <model-default>: <value>
     # (Optional): A map of bootstrap-constraints to set when bootstrapping the Juju controller.
     bootstrap-constraints:
       <bootstrap-constraint>: <value>
-    # (Optional): Channel from which to install MicroK8s.
+    # (Optional): Channel from which to install MicroK8s. If omitted, a fresh install uses
+    # the latest strict stable channel, and an existing install stays on the channel it is
+    # tracking.
     channel: <channel>
     # (Optional): MicroK8s addons to enable.
     addons:
       - <addon>[:<params>]
+    # (Optional): Image registry mirror for Docker Hub. Values support ${VAR} interpolation.
+    image-registry:
+      url: <url>
+      username: <username>
+      password: <password>
+    # (Optional): Mirrors and pull credentials for one or more registries.
+    # See "Image Registries" below. Values support ${VAR} interpolation.
+    image-registries:
+      - registry: <hostname>
+        mirror: <url>
+        username: <username>
+        password: <password>
 
   # (Optional) K8s provider configuration.
   k8s:
@@ -177,7 +203,12 @@ providers:
     enable: true | false
     # (Optional) Whether or not to bootstrap a controller onto K8s.
     bootstrap: true | false
-    # (Optional): Channel from which to install K8s.
+    # (Optional) Name of the Juju controller to bootstrap. Defaults to concierge-<provider>.
+    # Must match ^[a-z0-9]+[a-z0-9-]*$ and be unique across bootstrapped providers.
+    controller-name: <name>
+    # (Optional): Channel from which to install K8s. If omitted, a fresh install uses
+    # `1.32-classic/stable` (the Canonical Kubernetes LTS), and an existing install stays
+    # on the channel it is tracking.
     channel: <channel>
     # (Optional): A map of model-defaults to set when bootstrapping the Juju controller.
     model-defaults:
@@ -189,6 +220,18 @@ providers:
     features:
       <feature>:
         <key>: <value>
+    # (Optional): Image registry mirror for Docker Hub. Values support ${VAR} interpolation.
+    image-registry:
+      url: <url>
+      username: <username>
+      password: <password>
+    # (Optional): Mirrors and pull credentials for one or more registries.
+    # See "Image Registries" below. Values support ${VAR} interpolation.
+    image-registries:
+      - registry: <hostname>
+        mirror: <url>
+        username: <username>
+        password: <password>
 
   # (Optional) LXD provider configuration.
   lxd:
@@ -196,6 +239,9 @@ providers:
     enable: true | false
     # (Optional) Whether or not to bootstrap a controller onto LXD.
     bootstrap: true | false
+    # (Optional) Name of the Juju controller to bootstrap. Defaults to concierge-<provider>.
+    # Must match ^[a-z0-9]+[a-z0-9-]*$ and be unique across bootstrapped providers.
+    controller-name: <name>
     # (Optional): Channel from which to install LXD.
     channel: <channel>
     # (Optional): A map of model-defaults to set when bootstrapping the Juju controller.
@@ -211,6 +257,9 @@ providers:
     enable: true | false
     # (Optional) Whether or not to bootstrap a controller onto Google Cloud.
     bootstrap: true | false
+    # (Optional) Name of the Juju controller to bootstrap. Defaults to concierge-<provider>.
+    # Must match ^[a-z0-9]+[a-z0-9-]*$ and be unique across bootstrapped providers.
+    controller-name: <name>
     # (Optional): File containing credentials for Google cloud.
     # See below note on the credentials file format.
     credentials-file: <path>
@@ -223,6 +272,24 @@ providers:
 
 # (Optional) Additional host configuration.
 host:
+  # (Optional) Third-party apt repositories to add before installing packages,
+  # keyed by name. Each is removed again on restore.
+  repositories:
+    # A Launchpad PPA, added with add-apt-repository. Restore removes the PPA
+    # even if it was already configured before prepare.
+    <name>:
+      # Can't be combined with url, key, suite or components.
+      ppa: <user>/<ppa-name>
+    # A repository written to /etc/apt/sources.list.d/concierge-<name>.sources.
+    <name>:
+      # Base URL of the repository.
+      url: <url>
+      # HTTPS URL of the ASCII-armored signing key.
+      key: <key-url>
+      # (Optional) Suite; if omitted, the host's release codename is used.
+      suite: <suite>
+      components:
+        - <component>
   # (Optional) List of apt packages to install on the host.
   packages:
     - <package name>
@@ -289,6 +356,44 @@ cat ~/.local/share/juju/credentials.yaml | yq -r '.credentials.google.mycred' > 
 ```
 
 In the above example `google-creds.yaml` would be valid for the `credentials-file` option.
+
+#### Image Registries
+
+The `k8s` and `microk8s` providers accept an `image-registries` list. Each entry configures how containerd pulls images from one registry.
+
+| Key | Required | Description |
+| :-- | :------- | :---------- |
+| `registry` | Yes | The host name that image references use for the registry, such as `docker.io` or `ghcr.io`. A port is allowed, such as `registry.example.com:5000`. |
+| `mirror` | No | A URL to pull the registry's images through. If the mirror can't serve an image, containerd pulls it from the registry instead. |
+| `username`, `password` | No | Pull credentials. They're used for the mirror if `mirror` is set, and for the registry otherwise. Set both or neither. |
+
+If an entry sets both `mirror` and credentials, containerd sends the credentials only to the mirror, so if the mirror can't serve an image, containerd pulls it from the registry without them.
+
+Each entry needs a `mirror`, credentials, or both. Each registry can appear only once. If you also set `image-registry`, it configures `docker.io`, so don't add a `docker.io` entry to `image-registries`.
+
+For example, to pull Docker Hub images through a mirror and private images from GitHub Container Registry:
+
+```yaml
+providers:
+  k8s:
+    enable: true
+    bootstrap: true
+    image-registries:
+      - registry: docker.io
+        mirror: https://dockerhub-mirror.example.com
+      - registry: ghcr.io
+        username: ${GITHUB_ACTOR}
+        password: ${GITHUB_TOKEN}
+```
+
+Concierge writes a containerd `hosts.toml` file for each mirror. It adds credentials to containerd's registry configuration:
+
+- For Canonical Kubernetes, Concierge passes the credentials to `k8s bootstrap` in `/var/snap/k8s/common/concierge-bootstrap.yaml` (mode 0600), and removes that file once bootstrap has run. Canonical Kubernetes only reads them at bootstrap. If the cluster is already bootstrapped, Concierge logs a warning and doesn't change the credentials.
+- For MicroK8s, Concierge adds the credentials to `/var/snap/microk8s/current/args/containerd-template.toml` and restarts containerd.
+
+The credentials are stored in plain text in containerd's configuration. `concierge restore` removes the mirror files and the credentials.
+
+`image-registry` is the older form, which configures a Docker Hub mirror. It sends the credentials as a fixed HTTP `Authorization` header, which doesn't work for registries such as `ghcr.io` that issue tokens. Use `image-registries` for those.
 
 #### Example Config
 

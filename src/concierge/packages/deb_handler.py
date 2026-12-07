@@ -1,10 +1,30 @@
 """Debian package handler for installing and managing apt packages."""
 
+from typing import TYPE_CHECKING
+
 from concierge.core.logging import get_logger
 from concierge.system.command import Command
-from concierge.system.worker import Worker
+from concierge.system.helpers import run_exclusive
+
+if TYPE_CHECKING:
+    from concierge.system.worker import Worker
 
 logger = get_logger(__name__)
+
+# Environment variables that prevent apt/dpkg (and tools hooked into them,
+# such as needrestart) from blocking on interactive prompts during unattended
+# package operations. Without these, `apt-get install` can hang forever on a
+# needrestart "which services should be restarted?" dialog, a debconf question,
+# or a dpkg conffile conflict prompt.
+_APT_ENV = [
+    "DEBIAN_FRONTEND=noninteractive",
+    "NEEDRESTART_MODE=a",
+]
+
+
+def apt_command(*args: str) -> Command:
+    """Build an apt-get command that runs non-interactively."""
+    return Command(executable="apt-get", args=["-y", *args], env=list(_APT_ENV))
 
 
 class DebHandler:
@@ -51,8 +71,8 @@ class DebHandler:
             await self._remove_package(package)
 
         # Clean up unused dependencies
-        cmd = Command(executable="apt-get", args=["autoremove", "-y"])
-        await self.system.run_exclusive(cmd)
+        cmd = apt_command("autoremove")
+        await run_exclusive(self.system, cmd)
 
     async def _update_apt_cache(self) -> None:
         """Update the apt package cache.
@@ -60,8 +80,8 @@ class DebHandler:
         Raises:
             Exception: If apt update fails
         """
-        cmd = Command(executable="apt-get", args=["update"])
-        await self.system.run_exclusive(cmd)
+        cmd = apt_command("update")
+        await run_exclusive(self.system, cmd)
 
     async def _install_package(self, package: str) -> None:
         """Install a single package.
@@ -72,8 +92,18 @@ class DebHandler:
         Raises:
             Exception: If installation fails
         """
-        cmd = Command(executable="apt-get", args=["install", "-y", package])
-        await self.system.run_exclusive(cmd)
+        # Force dpkg to keep the existing conffile on conflict (--force-confold)
+        # unless there's a newer default (--force-confdef), so conffile conflicts
+        # never prompt.
+        cmd = apt_command(
+            "install",
+            "-o",
+            "Dpkg::Options::=--force-confdef",
+            "-o",
+            "Dpkg::Options::=--force-confold",
+            package,
+        )
+        await run_exclusive(self.system, cmd)
 
         logger.info("Installed apt package", package=package)
 
@@ -86,7 +116,7 @@ class DebHandler:
         Raises:
             Exception: If removal fails
         """
-        cmd = Command(executable="apt-get", args=["remove", "-y", package])
-        await self.system.run_exclusive(cmd)
+        cmd = apt_command("remove", package)
+        await run_exclusive(self.system, cmd)
 
         logger.info("Removed apt package", package=package)

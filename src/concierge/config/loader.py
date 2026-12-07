@@ -1,6 +1,7 @@
 """Configuration loading and parsing for Concierge."""
 
 import os
+import re
 from pathlib import Path
 
 import yaml
@@ -8,6 +9,7 @@ import yaml
 from concierge.config.models import ConciergeConfig, ConfigOverrides, SnapConfig
 from concierge.config.presets import get_preset
 from concierge.core.logging import get_logger
+from concierge.system.models import Snap
 
 logger = get_logger(__name__)
 
@@ -49,6 +51,9 @@ def load_config(
             logger.info("No config file found, using 'dev' preset")
             config = get_preset("dev")
 
+    # Expand environment variables in fields that support it
+    _expand_config_env_vars(config)
+
     # Apply overrides if provided
     if overrides:
         config.overrides = overrides
@@ -79,10 +84,14 @@ def _load_from_file(path: Path) -> ConciergeConfig:
         with path.open("r") as f:
             data = yaml.safe_load(f)
 
+        # Treat empty files as empty configuration
+        if data is None:
+            data = {}
+
         if not isinstance(data, dict):
             raise ValueError("Configuration file must contain a YAML mapping")
 
-        return ConciergeConfig.model_validate(data)
+        return ConciergeConfig.from_dict(data)
 
     except yaml.YAMLError as e:
         raise ValueError(f"Invalid YAML in configuration file: {e}") from e
@@ -104,6 +113,8 @@ def _apply_overrides(config: ConciergeConfig, overrides: ConfigOverrides) -> Non
         config.juju.disable = True
     if overrides.juju_channel:
         config.juju.channel = overrides.juju_channel
+    if overrides.juju_revision:
+        config.juju.revision = overrides.juju_revision
 
     # Provider channel overrides
     if overrides.lxd_channel:
@@ -135,9 +146,14 @@ def _apply_overrides(config: ConciergeConfig, overrides: ConfigOverrides) -> Non
 
     # Extra snaps
     if overrides.extra_snaps:
-        for snap_name in overrides.extra_snaps:
-            if snap_name not in config.host.snaps:
-                config.host.snaps[snap_name] = SnapConfig()
+        for snap_str in overrides.extra_snaps:
+            # Parse snap specification (e.g., "jq/latest/edge" -> name="jq", channel="latest/edge")
+            snap = Snap.from_string(snap_str)
+            if snap.name not in config.host.snaps:
+                config.host.snaps[snap.name] = SnapConfig(channel=snap.channel)
+            elif snap.channel:
+                # Update channel if specified (overrides preset/config channel)
+                config.host.snaps[snap.name].channel = snap.channel
 
     # Extra debs
     if overrides.extra_debs:
@@ -170,6 +186,7 @@ def get_env_overrides() -> ConfigOverrides:
     return ConfigOverrides(
         disable_juju=get_bool("disable_juju"),
         juju_channel=get_str("juju_channel"),
+        juju_revision=get_str("juju_revision"),
         k8s_channel=get_str("k8s_channel"),
         microk8s_channel=get_str("microk8s_channel"),
         lxd_channel=get_str("lxd_channel"),
@@ -179,4 +196,38 @@ def get_env_overrides() -> ConfigOverrides:
         google_credential_file=get_str("google_credential_file"),
         extra_snaps=get_list("extra_snaps"),
         extra_debs=get_list("extra_debs"),
+        skip_snap_refresh=get_bool("skip_snap_refresh"),
     )
+
+
+_ENV_VAR_PATTERN = re.compile(r"\$\{([a-zA-Z_][a-zA-Z0-9_]*)\}|\$([a-zA-Z_][a-zA-Z0-9_]*)")
+
+
+def _expand_env_vars(s: str) -> str:
+    """Expand $VAR and ${VAR} references in a string."""
+
+    def _replacer(match: re.Match[str]) -> str:
+        var_name = match.group(1) or match.group(2)
+        return os.environ.get(var_name, "")
+
+    return _ENV_VAR_PATTERN.sub(_replacer, s)
+
+
+def _expand_config_env_vars(config: ConciergeConfig) -> None:
+    """Expand environment variables in config string fields that support it."""
+    for registry in (
+        config.providers.microk8s.image_registry,
+        config.providers.k8s.image_registry,
+    ):
+        registry.url = _expand_env_vars(registry.url)
+        registry.username = _expand_env_vars(registry.username)
+        registry.password = _expand_env_vars(registry.password)
+
+    for entry in (
+        *config.providers.microk8s.image_registries,
+        *config.providers.k8s.image_registries,
+    ):
+        entry.registry = _expand_env_vars(entry.registry)
+        entry.mirror = _expand_env_vars(entry.mirror)
+        entry.username = _expand_env_vars(entry.username)
+        entry.password = _expand_env_vars(entry.password)

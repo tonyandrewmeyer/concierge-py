@@ -10,7 +10,7 @@ Installs LXD, K8s (MicroK8s or Canonical K8s), Juju, and development tools.
 - **CLI**: Typer-based command interface (src/concierge/cli/)
 - **Core**: Manager + Plan orchestration with asyncio (src/concierge/core/)
 - **Providers**: LXD, MicroK8s, K8s, Google Cloud implementations (src/concierge/providers/)
-- **Packages**: Snap and Deb handlers with aiohttp/snapd API (src/concierge/packages/)
+- **Packages**: Snap and Deb handlers with the snapd HTTP API (src/concierge/packages/)
 - **Juju**: Bootstrap and credential management (src/concierge/juju/)
 - **System**: Low-level command execution and workers (src/concierge/system/)
 
@@ -21,16 +21,15 @@ Installs LXD, K8s (MicroK8s or Canonical K8s), Juju, and development tools.
 - **Typer** for CLI with rich output
 - **Pydantic** for configuration validation
 - **structlog** for structured logging
-- **aiohttp** for snapd HTTP API communication
-- **tenacity** for retry logic
+- **http.client** (stdlib) over the snapd Unix socket for snapd HTTP API communication
+- **concierge.system.retry** for retry logic (stdlib only)
 - **uv** for package management
 
 ## Development Workflow
 
 1. Use `uv` for all package operations (not pip directly)
-2. Run `uv venv` to create virtual environment
-3. Run `uv pip install -e ".[dev]"` to install with dev dependencies
-4. All code must pass: ruff format, ruff check, ty, pytest
+2. Run `uv sync` to create the virtual environment and install the project with its dev dependency group
+3. All code must pass: ruff format, ruff check, ty, pytest
 
 ## Code Style
 
@@ -39,7 +38,8 @@ Installs LXD, K8s (MicroK8s or Canonical K8s), Juju, and development tools.
 - **Linting**: Use ruff for both linting and formatting
 - **Async patterns**: Follow asyncio best practices (no blocking I/O in async functions)
 - **Logging**: Use structlog with structured context
-- **Error handling**: Use tenacity for retries, explicit error messages
+- **Error handling**: Use `retry_with_backoff` from `concierge.system.retry` for retries, explicit error messages
+- **Comments**: Use full sentences (ending with punctuation) and use comments to explain *why* changes are made, *not* what is being done - usually comments are not needed because the code should be understandable without them
 
 ## Testing
 

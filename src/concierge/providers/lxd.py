@@ -1,13 +1,18 @@
 """LXD provider implementation."""
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from concierge.config.models import ConciergeConfig
 from concierge.core.logging import get_logger
-from concierge.packages.snap_handler import SnapHandler
+from concierge.packages.snap_handler import SnapHandler, channel_satisfied
+from concierge.providers.base import default_controller_name
 from concierge.system.command import Command
+from concierge.system.helpers import run_exclusive
 from concierge.system.models import Snap
-from concierge.system.worker import Worker
+
+if TYPE_CHECKING:
+    from concierge.config.models import ConciergeConfig
+    from concierge.system.models import InstalledSnapInfo
+    from concierge.system.worker import Worker
 
 logger = get_logger(__name__)
 
@@ -28,6 +33,8 @@ class LXD:
         """
         self.system = system
         self._bootstrap = config.providers.lxd.bootstrap
+        self._skip_snap_refresh = config.overrides.skip_snap_refresh
+        self._controller_name = config.providers.lxd.controller_name
         self._model_defaults = config.providers.lxd.model_defaults
         self._bootstrap_constraints = config.providers.lxd.bootstrap_constraints
 
@@ -71,6 +78,10 @@ class LXD:
         """Check if bootstrap is enabled."""
         return self._bootstrap
 
+    def controller_name(self) -> str:
+        """Get the name of the Juju controller bootstrapped on this provider."""
+        return self._controller_name or default_controller_name(self.name())
+
     def cloud_name(self) -> str:
         """Get the Juju cloud name."""
         return "localhost"
@@ -97,17 +108,28 @@ class LXD:
         Raises:
             Exception: If installation fails
         """
-        # Check if LXD needs to be stopped for refresh
-        restart = await self._workaround_refresh()
+        snap = self.snaps[0]
+        snap_handler = SnapHandler(
+            self.system, self.snaps, skip_refresh_if_current=self._skip_snap_refresh
+        )
 
-        # Install/refresh LXD
-        snap_handler = SnapHandler(self.system, self.snaps)
-        await snap_handler.prepare()
+        # If LXD is already on the right channel and refreshes are being skipped,
+        # there is nothing to stop or refresh, and no need to query the snap store.
+        if await snap_handler.prepare_if_current(snap):
+            return
 
-        # Restart LXD if we stopped it
-        if restart:
-            cmd = Command(executable="snap", args=["start", self.name()])
-            await self.system.run_exclusive(cmd)
+        # Look up the snap details once, before touching LXD. This queries the
+        # snap store, which may fail, and that should leave LXD as it was.
+        snap_info = await self.system.snap_info(snap.name, snap.channel)
+
+        restart = await self._workaround_refresh(snap_info)
+        try:
+            await snap_handler.prepare_snap(snap, snap_info)
+        finally:
+            # Start LXD again even if the refresh failed, so it is not left stopped.
+            if restart:
+                cmd = Command(executable="snap", args=["start", self.name()])
+                await run_exclusive(self.system, cmd)
 
     async def _init(self) -> None:
         """Initialize LXD with minimal configuration.
@@ -157,10 +179,13 @@ class LXD:
         cmd2 = Command(executable="iptables", args=["-P", "FORWARD", "ACCEPT"])
         await self.system.run(cmd2)
 
-    async def _workaround_refresh(self) -> bool:
+    async def _workaround_refresh(self, snap_info: InstalledSnapInfo) -> bool:
         """Stop LXD before channel refresh if needed.
 
         This works around a snap refresh issue with missing socket files.
+
+        Args:
+            snap_info: Details of the installed LXD snap
 
         Returns:
             True if LXD was stopped and needs to be restarted
@@ -168,14 +193,13 @@ class LXD:
         Raises:
             Exception: If snap operations fail
         """
-        snap_info = await self.system.snap_info(self.name(), self.channel)
-
         # Only stop if installed AND channel is changing
         if snap_info.installed:
             # No stop needed if:
             # - No channel specified (refresh on current channel)
-            # - Tracking channel matches target channel
-            if not self.channel or snap_info.tracking_channel == self.channel:
+            # - Tracking channel matches target channel (including "stable"
+            #   against "latest/stable")
+            if channel_satisfied(self.channel, snap_info.tracking_channel):
                 logger.debug(
                     "Skipping LXD stop - no channel change required",
                     tracking=snap_info.tracking_channel,
@@ -190,7 +214,7 @@ class LXD:
                 target=self.channel,
             )
             cmd = Command(executable="snap", args=["stop", self.name()])
-            await self.system.run_exclusive(cmd)
+            await run_exclusive(self.system, cmd)
             return True
 
         return False

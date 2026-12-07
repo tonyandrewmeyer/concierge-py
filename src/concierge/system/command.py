@@ -2,6 +2,7 @@
 
 import shlex
 from dataclasses import dataclass, field
+from shutil import which
 
 
 @dataclass
@@ -13,12 +14,18 @@ class Command:
         args: Arguments to pass to the executable
         user: Optional user to run the command as (via sudo)
         group: Optional group to run the command as (via sudo)
+        env: Extra environment variables, in "KEY=value" form, that are set
+            for the command. Rendered as assignments immediately preceding the
+            executable, which works both for plain shell invocations and for
+            commands run via `sudo` (sudo accepts leading `VAR=value` args).
     """
 
     executable: str
     args: list[str] = field(default_factory=list)
     user: str = ""
     group: str = ""
+    read_only: bool = False
+    env: list[str] = field(default_factory=list)
 
     @property
     def full_command(self) -> list[str]:
@@ -27,10 +34,18 @@ class Command:
         Returns:
             List of command components
         """
+        # Resolve executable path (similar to Go's exec.LookPath).
+        executable_path = which(self.executable)
+        if executable_path is None:
+            executable_path = self.executable
+
         cmd: list[str] = []
 
-        # Add sudo prefix if user or group is specified
-        if (self.user or self.group) and self.user != "root":
+        # Add sudo prefix if user or group is specified. This happens even when
+        # the user is root: concierge already runs as root, so `sudo -u root` is
+        # a no-op on its own, but dropping it would also drop the `-g` that goes
+        # with it and leave the command in the wrong supplementary groups.
+        if self.user or self.group:
             cmd.append("sudo")
 
             if self.user:
@@ -39,7 +54,14 @@ class Command:
             if self.group:
                 cmd.extend(["-g", self.group])
 
-        cmd.append(self.executable)
+        # Environment assignments render as unquoted `KEY=value` tokens. shlex
+        # only quotes when a character outside its safe set appears; `=` is in
+        # the set, so plain "KEY=value" strings pass through unchanged. A
+        # quoted word containing `=` would be parsed by the shell as a command
+        # name, not an assignment.
+        cmd.extend(self.env)
+
+        cmd.append(executable_path)
         cmd.extend(self.args)
 
         return cmd
