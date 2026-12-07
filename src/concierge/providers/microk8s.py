@@ -7,7 +7,14 @@ from typing import TYPE_CHECKING, Any
 from concierge.core.logging import get_logger
 from concierge.packages.snap_handler import SnapHandler
 from concierge.providers.base import default_controller_name, installed_channel
-from concierge.providers.registry import build_hosts_toml
+from concierge.providers.registry import (
+    build_hosts_toml,
+    build_registry_auth_toml,
+    has_registry_auth,
+    remove_registry_mirrors,
+    validate_registries,
+    write_registry_mirrors,
+)
 from concierge.system.command import Command, CommandError
 from concierge.system.dryrun import is_dry_run
 from concierge.system.helpers import run_with_retries, write_home_file
@@ -18,6 +25,18 @@ if TYPE_CHECKING:
     from concierge.system.worker import Worker
 
 logger = get_logger(__name__)
+
+MICROK8S_CERTS_DIR = Path("/var/snap/microk8s/current/args/certs.d")
+
+# MicroK8s renders containerd's config from this template each time containerd starts.
+MICROK8S_CONTAINERD_TEMPLATE = Path("/var/snap/microk8s/current/args/containerd-template.toml")
+
+# The markers let re-running prepare replace the block rather than add another,
+# and let restore remove it.
+MICROK8S_REGISTRIES_BEGIN = (
+    "# BEGIN concierge image-registries (managed by concierge, do not edit)"
+)
+MICROK8S_REGISTRIES_END = "# END concierge image-registries"
 
 # The channel from which MicroK8s is installed, if it is not already installed
 # and the latest strict version cannot be determined.
@@ -114,6 +133,7 @@ class MicroK8s:
         # The override also replaces a range given in the addons list
         # ("metallb:<range>"), the way the channel overrides replace a configured channel.
         self._metallb_ip_range_forced = bool(config.overrides.metallb_ip_range)
+        self._image_registries = config.providers.microk8s.image_registries
         self._skip_snap_refresh = config.overrides.skip_snap_refresh
 
         # The channel MicroK8s is installed from: the one requested in the
@@ -140,6 +160,7 @@ class MicroK8s:
         await self._install()
         await self._init()
         await self._configure_image_registry()
+        await self._configure_image_registries()
         await self._enable_addons()
         await self._enable_non_root_user_control()
         await self._setup_kubectl()
@@ -152,6 +173,10 @@ class MicroK8s:
         Raises:
             Exception: If restoration fails
         """
+        # Removing the snap with --purge also removes these files, but they are
+        # undone first so that credentials don't outlive a failed snap removal.
+        await self._restore_image_registries()
+
         snap_handler = SnapHandler(self.system, self.snaps)
         await snap_handler.restore()
 
@@ -237,6 +262,83 @@ class MicroK8s:
 
         # Wait for services to come back up before downstream commands run.
         await self._init()
+
+    async def _configure_image_registries(self) -> None:
+        """Write a hosts.toml for each image-registries mirror and add the credentials.
+
+        The credentials go in the containerd template, and containerd is restarted if
+        the template changed, because containerd only reads it at startup.
+        """
+        if not self._image_registries:
+            return
+
+        validate_registries(self._image_registries, self._image_registry)
+        await write_registry_mirrors(self.system, MICROK8S_CERTS_DIR, self._image_registries)
+
+        if not has_registry_auth(self._image_registries):
+            return
+
+        logger.info("Configuring image registry credentials")
+
+        template = (await self.system.read_file(MICROK8S_CONTAINERD_TEMPLATE)).decode()
+        base = strip_microk8s_registries(template)
+        updated = append_microk8s_registries(
+            base, build_registry_auth_toml(self._image_registries)
+        )
+        if updated == template:
+            logger.debug("Containerd template already has the image registry credentials")
+            return
+
+        await self.system.write_file(MICROK8S_CONTAINERD_TEMPLATE, updated.encode())
+
+        cmd = Command(
+            executable="systemctl", args=["restart", "snap.microk8s.daemon-containerd.service"]
+        )
+        await self.system.run(cmd)
+
+        await self._init()
+
+    async def _restore_image_registries(self) -> None:
+        """Remove the image-registries mirror directories and the template credentials.
+
+        Failures are logged as warnings rather than failing restore.
+        """
+        if not self._image_registries:
+            return
+
+        await remove_registry_mirrors(self.system, MICROK8S_CERTS_DIR, self._image_registries)
+
+        try:
+            template = (await self.system.read_file(MICROK8S_CONTAINERD_TEMPLATE)).decode()
+        except FileNotFoundError:
+            return
+        except Exception as e:
+            logger.warning(
+                "Failed to read containerd template",
+                path=str(MICROK8S_CONTAINERD_TEMPLATE),
+                error=str(e),
+            )
+            return
+
+        try:
+            stripped = strip_microk8s_registries(template)
+        except ValueError as e:
+            logger.warning(
+                "Failed to remove image registry credentials from containerd template",
+                error=str(e),
+            )
+            return
+        if stripped == template:
+            return
+
+        logger.debug("Removing image registry credentials", path=str(MICROK8S_CONTAINERD_TEMPLATE))
+        try:
+            await self.system.write_file(MICROK8S_CONTAINERD_TEMPLATE, stripped.encode())
+        except Exception as e:
+            logger.warning(
+                "Failed to remove image registry credentials from containerd template",
+                error=str(e),
+            )
 
     async def _init(self) -> None:
         """Wait for MicroK8s to be ready.
@@ -482,3 +584,36 @@ class MicroK8s:
 
         # Write to .kube/config
         await write_home_file(self.system, Path(".kube/config"), result)
+
+
+def append_microk8s_registries(template: str, auth: str) -> str:
+    """Append a marked block holding the registry credentials to the containerd template."""
+    if template:
+        if not template.endswith("\n"):
+            template += "\n"
+        template += "\n"
+    return f"{template}{MICROK8S_REGISTRIES_BEGIN}\n{auth}{MICROK8S_REGISTRIES_END}\n"
+
+
+def strip_microk8s_registries(template: str) -> str:
+    """Remove the block that append_microk8s_registries added, if there is one.
+
+    Raises:
+        ValueError: If the template has a begin marker but no end marker after it.
+    """
+    begin = template.find(MICROK8S_REGISTRIES_BEGIN)
+    if begin < 0:
+        return template
+    length = template[begin:].find(MICROK8S_REGISTRIES_END)
+    if length < 0:
+        raise ValueError(
+            f"containerd template {MICROK8S_CONTAINERD_TEMPLATE} has a "
+            f"{MICROK8S_REGISTRIES_BEGIN!r} line with no matching {MICROK8S_REGISTRIES_END!r} line"
+        )
+    end = begin + length + len(MICROK8S_REGISTRIES_END)
+    if template[end:].startswith("\n"):
+        end += 1
+    # The blank line that append_microk8s_registries added before the block goes too.
+    if template[:begin].endswith("\n\n"):
+        begin -= 1
+    return template[:begin] + template[end:]

@@ -22,7 +22,7 @@ _APT_ENV = [
 ]
 
 
-def _apt_command(*args: str) -> Command:
+def apt_command(*args: str) -> Command:
     """Build an apt-get command that runs non-interactively."""
     return Command(executable="apt-get", args=["-y", *args], env=list(_APT_ENV))
 
@@ -71,7 +71,7 @@ class DebHandler:
             await self._remove_package(package)
 
         # Clean up unused dependencies
-        cmd = _apt_command("autoremove")
+        cmd = apt_command("autoremove")
         await run_exclusive(self.system, cmd)
 
     async def _update_apt_cache(self) -> None:
@@ -80,7 +80,7 @@ class DebHandler:
         Raises:
             Exception: If apt update fails
         """
-        cmd = _apt_command("update")
+        cmd = apt_command("update")
         await run_exclusive(self.system, cmd)
 
     async def _install_package(self, package: str) -> None:
@@ -95,7 +95,7 @@ class DebHandler:
         # Force dpkg to keep the existing conffile on conflict (--force-confold)
         # unless there's a newer default (--force-confdef), so conffile conflicts
         # never prompt.
-        cmd = _apt_command(
+        cmd = apt_command(
             "install",
             "-o",
             "Dpkg::Options::=--force-confdef",
@@ -116,7 +116,7 @@ class DebHandler:
         Raises:
             Exception: If removal fails
         """
-        cmd = _apt_command("remove", package)
+        cmd = apt_command("remove", package)
         await run_exclusive(self.system, cmd)
 
         logger.info("Removed apt package", package=package)
