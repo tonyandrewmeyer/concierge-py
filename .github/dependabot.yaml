@@ -1,42 +1,58 @@
+# Routine version-update sweeps only. CVE patches are raised by the
+# repo-level "Dependabot security updates" toggle, which is event-driven
+# and does not honour the schedule below.
 version: 2
-updates:
-  # Dependabot allows only one config per ecosystem and directory, so patch and minor
-  # updates share this entry. Security updates are raised separately by Dependabot
-  # security updates and do not depend on this schedule.
-  - package-ecosystem: "pip"
-    directory: "/"
-    schedule:
-      interval: "daily"
-    cooldown:
-      default-days: 14
-      semver-patch-days: 7  # Don't adopt a patch release until it's 7 days old.
-      semver-minor-days: 14  # Preserves the 14-day intent of the old (ignored) setting.
-    open-pull-requests-limit: 10
-    groups:
-      minor-and-patch:
-        update-types:
-          - "minor"
-          - "patch"
-    labels:
-      - "dependencies"
-    versioning-strategy: increase
-    ignore:
-      - dependency-name: "*"
-        update-types: ["version-update:semver-major"]
 
-  # GitHub Actions updates - immediate for security
+updates:
+  # ===================================================================
+  # GitHub Actions: routine lane (monthly, single grouped PR)
+  # ===================================================================
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
-      interval: "weekly"
-      day: "monday"
-    cooldown:
-      default-days: 7  # Don't adopt a release until it's 7 days old.
-    open-pull-requests-limit: 5
-    groups:
-      actions-security:
-        patterns:
-          - "*"
+      interval: "monthly"
     labels:
       - "dependencies"
-      - "github-actions"
+    open-pull-requests-limit: 100
+    commit-message:
+      prefix: "chore"
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns:
+          - "*"
+
+  # ===================================================================
+  # Python (uv): routine lane (monthly, grouped along two seams)
+  # ===================================================================
+  - package-ecosystem: "uv"
+    directory: "/"
+    schedule:
+      interval: "monthly"
+    labels:
+      - "dependencies"
+    open-pull-requests-limit: 100
+    commit-message:
+      prefix: "chore"
+    cooldown:
+      default-days: 7
+      semver-major-days: 14
+    groups:
+      # Linters / type-checkers / test tooling. Majors ride along; we do
+      # not pin these and a major bump is low-risk to review in a batch.
+      dev-tooling:
+        patterns:
+          - "ruff"
+          - "ty"
+          - "zizmor"
+          - "pytest"
+          - "pytest-*"
+      # Everything else, minor + patch only. A runtime MAJOR falls through
+      # to its own ungrouped PR so it never silently rides a patch bundle.
+      runtime:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
