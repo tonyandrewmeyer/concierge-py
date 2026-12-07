@@ -2,7 +2,7 @@
 
 This file tracks synchronization status with [canonical/concierge](https://github.com/canonical/concierge) (the Go implementation).
 
-**Last sync check:** 2026-11-29
+**Last sync check:** 2026-12-06
 **Baseline:** concierge-py created 2024-10-10, syncing changes after that date
 
 ## Pending Changes
@@ -43,6 +43,7 @@ All changes have been ported. See branches below for PRs.
 | [#71](https://github.com/tonyandrewmeyer/concierge-py/pull/71) | `test/spread-uv-lock-before-charmcraft-pack` | `6ea98ec` | Run `uv lock` before packing the `charmcraft init` template in the spread test |
 | [#72](https://github.com/tonyandrewmeyer/concierge-py/pull/72) | `feat/host-apt-repositories` | `dcf5463` | Support third-party apt repositories in the host block (draft: large) |
 | [#73](https://github.com/tonyandrewmeyer/concierge-py/pull/73) | `feat/multiple-image-registries` | `30303cf` | Allow several image registries, each with a mirror or credentials (draft: large) |
+| [#75](https://github.com/tonyandrewmeyer/concierge-py/pull/75) | `fix/microk8s-metallb-rbac` | `914a1bc` | Patch MetalLB RBAC on MicroK8s 1.36 and make its range configurable (large) |
 
 ### Previously Merged
 
@@ -71,6 +72,7 @@ All changes have been ported. See branches below for PRs.
 | `f7b67a7` | Drop logs to trace if an error is expected | Python's runner only prints command output when `--trace` is set, so expected failures are already silenced by default |
 | `6c8b60c` | Add Code of Conduct linking to Ubuntu CoC | concierge-py already ships a Contributor Covenant `CODE_OF_CONDUCT.md`; the upstream stylistic swap to the Ubuntu link is a Charm Tech alignment change and not a behavioural port |
 | `09181e5` | Attest release artifacts via `actions/attest-build-provenance` | `.github/workflows/publish.yaml` already runs `actions/attest-build-provenance@v3` against the built PyPI distributions |
+| `141335c` | Run CI on pull requests to `*-maintenance` branches | `.github/workflows/ci.yaml` has no branch filter on `pull_request`, so CI already runs for PRs to every branch |
 
 ## Previously Implemented
 
@@ -112,7 +114,7 @@ These changes don't apply to the Python implementation:
 - `c0a08551` - Replace `fatih/color` with stdlib ANSI (Go dependency reduction, no behavioural change)
 - `1d576fa` - Pin `extra-packages` spread test snap channels to `latest/stable` (Go spread integration test only, no unit-test analogue)
 - `5de3283` - Replace viper with Canonical's YAML loader (Python uses Pydantic/PyYAML, not viper)
-- Various Go dependency bumps and GitHub Action version bumps (`43771aa`, `3ee502c`, `defca86`, `9c4a90b`, `cf9537c`, `c549727`, `aeda3bc`, `90530f3`, `ef54599`, `3d81a68`, `1978fec`, `47e975c`, `9997760`, `4ddfab5`, `e1db0f7`, `e1d3560`, `2415af7`, `81a3d92`, `059f929`, `c98a771`, `8dc236c`, `83c8491`, `e84a35e`, `ad72040`, `7827c97`, `79f49c0`)
+- Various Go dependency bumps and GitHub Action version bumps (`43771aa`, `3ee502c`, `defca86`, `9c4a90b`, `cf9537c`, `c549727`, `aeda3bc`, `90530f3`, `ef54599`, `3d81a68`, `1978fec`, `47e975c`, `9997760`, `4ddfab5`, `e1db0f7`, `e1d3560`, `2415af7`, `81a3d92`, `059f929`, `c98a771`, `8dc236c`, `83c8491`, `e84a35e`, `ad72040`, `7827c97`, `79f49c0`, `c36130c`, `65b505d`)
 - `91d233a` - Initial Sphinx/Diataxis docs site for the Go tool (`docs/` build, `canonical-sphinx` stack, Docs CI workflow) — concierge-py's docs live in the README, not a Sphinx site; no behavioural analogue
 - `f311d29` - Enable Read the Docs publishing for the Go docs site — infrastructure for the Sphinx site added in `91d233a`, not applicable here
 - `74d0c03` - Link to the newly-published Go docs site from README/CONTRIBUTING/SECURITY/goreleaser — links point at Go-specific published docs concierge-py doesn't have
