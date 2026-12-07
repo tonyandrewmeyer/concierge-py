@@ -129,6 +129,12 @@ def _build_parser() -> argparse.ArgumentParser:
     prepare.add_argument("--juju-revision", default="", help="Juju snap revision override")
     prepare.add_argument("--lxd-channel", default="", help="LXD snap channel override")
     prepare.add_argument("--microk8s-channel", default="", help="MicroK8s snap channel override")
+    prepare.add_argument(
+        "--metallb-ip-range",
+        default="",
+        help="IP range override for the MicroK8s metallb addon: '<start>-<end>', a CIDR, "
+        "or a comma-separated list of either",
+    )
     prepare.add_argument("--k8s-channel", default="", help="K8s snap channel override")
     prepare.add_argument(
         "--charmcraft-channel", default="", help="Charmcraft snap channel override"
@@ -208,6 +214,7 @@ def _prepare(args: argparse.Namespace) -> None:
         juju_revision=args.juju_revision or env_overrides.juju_revision,
         k8s_channel=args.k8s_channel or env_overrides.k8s_channel,
         microk8s_channel=args.microk8s_channel or env_overrides.microk8s_channel,
+        metallb_ip_range=args.metallb_ip_range or env_overrides.metallb_ip_range,
         lxd_channel=args.lxd_channel or env_overrides.lxd_channel,
         charmcraft_channel=args.charmcraft_channel or env_overrides.charmcraft_channel,
         snapcraft_channel=args.snapcraft_channel or env_overrides.snapcraft_channel,

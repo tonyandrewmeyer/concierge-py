@@ -1,6 +1,7 @@
 """Plan for executing Concierge operations."""
 
 import asyncio
+import ipaddress
 import re
 from typing import TYPE_CHECKING
 
@@ -88,6 +89,65 @@ def _validate_controller_names(plan: Plan) -> None:
                 f"the controller name {name!r}"
             )
         seen[name] = provider.name()
+
+
+def _valid_metallb_ip_range_item(item: str) -> bool:
+    """Report whether item is a CIDR, or two same-family addresses in ascending order."""
+    _, slash, prefix_len = item.partition("/")
+    if slash:
+        # ipaddress also takes netmasks after the slash, which the addon doesn't.
+        if not prefix_len.isdigit():
+            return False
+        try:
+            ipaddress.ip_network(item, strict=False)
+        except ValueError:
+            return False
+        return True
+
+    start, dash, end = item.partition("-")
+    if not dash:
+        return False
+    try:
+        start_address = ipaddress.ip_address(start)
+        end_address = ipaddress.ip_address(end)
+    except ValueError:
+        return False
+    if start_address.version != end_address.version:
+        return False
+    return int(start_address) <= int(end_address)
+
+
+def _validate_metallb_ip_range(plan: Plan) -> None:
+    """Check the MetalLB range before anything is installed.
+
+    The metallb addon rejects a bad range too, but only after the earlier addons
+    are enabled, and concierge retries it for five minutes first.
+
+    Raises:
+        ValueError: If a range is not a comma-separated list of ranges and CIDRs
+    """
+    if not any(provider.name() == "microk8s" for provider in plan.providers):
+        return
+
+    override = plan.config.overrides.metallb_ip_range
+    ip_ranges: list[str] = []
+    if ip_range := override or plan.config.providers.microk8s.metallb_ip_range:
+        ip_ranges.append(ip_range)
+    # The override replaces a range in the addons list, so that is only used without one.
+    if not override:
+        ip_ranges.extend(
+            addon.removeprefix("metallb:")
+            for addon in plan.config.providers.microk8s.addons
+            if addon.startswith("metallb:")
+        )
+
+    for ip_range in ip_ranges:
+        for item in ip_range.split(","):
+            if not _valid_metallb_ip_range_item(item):
+                raise ValueError(
+                    f"invalid MetalLB IP range {ip_range!r}: {item!r} is not a range "
+                    "(<start>-<end>) or a CIDR"
+                )
 
 
 def _validate_repositories(plan: Plan) -> None:
@@ -232,4 +292,5 @@ class Plan:
             Exception: If validation fails
         """
         _validate_controller_names(self)
+        _validate_metallb_ip_range(self)
         _validate_repositories(self)
