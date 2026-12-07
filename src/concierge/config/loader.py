@@ -222,3 +222,12 @@ def _expand_config_env_vars(config: ConciergeConfig) -> None:
         registry.url = _expand_env_vars(registry.url)
         registry.username = _expand_env_vars(registry.username)
         registry.password = _expand_env_vars(registry.password)
+
+    for entry in (
+        *config.providers.microk8s.image_registries,
+        *config.providers.k8s.image_registries,
+    ):
+        entry.registry = _expand_env_vars(entry.registry)
+        entry.mirror = _expand_env_vars(entry.mirror)
+        entry.username = _expand_env_vars(entry.username)
+        entry.password = _expand_env_vars(entry.password)

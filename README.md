@@ -184,6 +184,18 @@ providers:
     # (Optional): MicroK8s addons to enable.
     addons:
       - <addon>[:<params>]
+    # (Optional): Image registry mirror for Docker Hub. Values support ${VAR} interpolation.
+    image-registry:
+      url: <url>
+      username: <username>
+      password: <password>
+    # (Optional): Mirrors and pull credentials for one or more registries.
+    # See "Image Registries" below. Values support ${VAR} interpolation.
+    image-registries:
+      - registry: <hostname>
+        mirror: <url>
+        username: <username>
+        password: <password>
 
   # (Optional) K8s provider configuration.
   k8s:
@@ -208,6 +220,18 @@ providers:
     features:
       <feature>:
         <key>: <value>
+    # (Optional): Image registry mirror for Docker Hub. Values support ${VAR} interpolation.
+    image-registry:
+      url: <url>
+      username: <username>
+      password: <password>
+    # (Optional): Mirrors and pull credentials for one or more registries.
+    # See "Image Registries" below. Values support ${VAR} interpolation.
+    image-registries:
+      - registry: <hostname>
+        mirror: <url>
+        username: <username>
+        password: <password>
 
   # (Optional) LXD provider configuration.
   lxd:
@@ -332,6 +356,44 @@ cat ~/.local/share/juju/credentials.yaml | yq -r '.credentials.google.mycred' > 
 ```
 
 In the above example `google-creds.yaml` would be valid for the `credentials-file` option.
+
+#### Image Registries
+
+The `k8s` and `microk8s` providers accept an `image-registries` list. Each entry configures how containerd pulls images from one registry.
+
+| Key | Required | Description |
+| :-- | :------- | :---------- |
+| `registry` | Yes | The host name that image references use for the registry, such as `docker.io` or `ghcr.io`. A port is allowed, such as `registry.example.com:5000`. |
+| `mirror` | No | A URL to pull the registry's images through. If the mirror can't serve an image, containerd pulls it from the registry instead. |
+| `username`, `password` | No | Pull credentials. They're used for the mirror if `mirror` is set, and for the registry otherwise. Set both or neither. |
+
+If an entry sets both `mirror` and credentials, containerd sends the credentials only to the mirror, so if the mirror can't serve an image, containerd pulls it from the registry without them.
+
+Each entry needs a `mirror`, credentials, or both. Each registry can appear only once. If you also set `image-registry`, it configures `docker.io`, so don't add a `docker.io` entry to `image-registries`.
+
+For example, to pull Docker Hub images through a mirror and private images from GitHub Container Registry:
+
+```yaml
+providers:
+  k8s:
+    enable: true
+    bootstrap: true
+    image-registries:
+      - registry: docker.io
+        mirror: https://dockerhub-mirror.example.com
+      - registry: ghcr.io
+        username: ${GITHUB_ACTOR}
+        password: ${GITHUB_TOKEN}
+```
+
+Concierge writes a containerd `hosts.toml` file for each mirror. It adds credentials to containerd's registry configuration:
+
+- For Canonical Kubernetes, Concierge passes the credentials to `k8s bootstrap` in `/var/snap/k8s/common/concierge-bootstrap.yaml` (mode 0600), and removes that file once bootstrap has run. Canonical Kubernetes only reads them at bootstrap. If the cluster is already bootstrapped, Concierge logs a warning and doesn't change the credentials.
+- For MicroK8s, Concierge adds the credentials to `/var/snap/microk8s/current/args/containerd-template.toml` and restarts containerd.
+
+The credentials are stored in plain text in containerd's configuration. `concierge restore` removes the mirror files and the credentials.
+
+`image-registry` is the older form, which configures a Docker Hub mirror. It sends the credentials as a fixed HTTP `Authorization` header, which doesn't work for registries such as `ghcr.io` that issue tokens. Use `image-registries` for those.
 
 #### Example Config
 
