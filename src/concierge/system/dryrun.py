@@ -45,7 +45,7 @@ class DryRunWorker:
     async def read_file(self, filepath: Path) -> bytes:
         return await self._real.read_file(filepath)
 
-    async def write_file(self, filepath: Path, contents: bytes) -> None:
+    async def write_file(self, filepath: Path, contents: bytes, mode: int = 0o600) -> None:
         print(f"# Write file: {filepath}", file=self._out)
 
     async def mkdir_all(self, dirpath: Path) -> None:

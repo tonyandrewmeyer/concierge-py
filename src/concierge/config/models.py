@@ -220,6 +220,19 @@ class ImageRegistryConfig(_ConfigBase):
 
 
 @dataclass
+class RegistryConfig(_ConfigBase):
+    """How containerd pulls images from one registry: through a mirror, with credentials, or both.
+
+    The credentials are used for the mirror if one is set, otherwise for the registry itself.
+    """
+
+    registry: str = ""
+    mirror: str = ""
+    username: str = ""
+    password: str = ""
+
+
+@dataclass
 class MicroK8sConfig(_ConfigBase):
     """Configuration for MicroK8s provider."""
 
@@ -230,6 +243,9 @@ class MicroK8sConfig(_ConfigBase):
     addons: list[str] = field(default_factory=list)
     image_registry: ImageRegistryConfig = field(
         default_factory=ImageRegistryConfig, metadata=_alias("image-registry")
+    )
+    image_registries: list[RegistryConfig] = field(
+        default_factory=list, metadata=_alias("image-registries")
     )
     model_defaults: dict[str, str] = field(default_factory=dict, metadata=_alias("model-defaults"))
     bootstrap_constraints: dict[str, str] = field(
@@ -248,6 +264,9 @@ class K8sConfig(_ConfigBase):
     features: dict[str, dict[str, str]] = field(default_factory=dict)
     image_registry: ImageRegistryConfig = field(
         default_factory=ImageRegistryConfig, metadata=_alias("image-registry")
+    )
+    image_registries: list[RegistryConfig] = field(
+        default_factory=list, metadata=_alias("image-registries")
     )
     model_defaults: dict[str, str] = field(default_factory=dict, metadata=_alias("model-defaults"))
     bootstrap_constraints: dict[str, str] = field(
@@ -299,9 +318,26 @@ class SnapConfig(_ConfigBase):
 
 
 @dataclass
-class HostConfig(_ConfigBase):
-    """Configuration for host packages and snaps."""
+class RepositoryConfig(_ConfigBase):
+    """A third-party apt repository to add to the host.
 
+    Either `ppa` (a Launchpad PPA in the form "user/name") is set on its own, or the
+    repository is given by `url`, `key` (an HTTPS URL to an ASCII-armored signing key),
+    `components` and, optionally, `suite`, which defaults to the host's release codename.
+    """
+
+    ppa: str = ""
+    url: str = ""
+    key: str = ""
+    suite: str = ""
+    components: list[str] = field(default_factory=list)
+
+
+@dataclass
+class HostConfig(_ConfigBase):
+    """Configuration for host repositories, packages and snaps."""
+
+    repositories: dict[str, RepositoryConfig] = field(default_factory=dict)
     packages: list[str] = field(default_factory=list)
     snaps: dict[str, SnapConfig] = field(default_factory=dict)
 

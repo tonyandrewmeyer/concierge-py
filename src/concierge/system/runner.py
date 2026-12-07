@@ -157,17 +157,18 @@ class System:
             raise FileNotFoundError(f"File '{filepath}' does not exist")
         return filepath.read_bytes()
 
-    async def write_file(self, filepath: Path, contents: bytes) -> None:
+    async def write_file(self, filepath: Path, contents: bytes, mode: int = 0o600) -> None:
         """Write contents to a file.
 
-        Every caller writes into the user's home directory, and every such
-        file can carry secrets: Juju cloud credentials, a kubeconfig, or the
-        cached runtime config, which holds the image registry password when
-        one is configured. The file is chmod'd to 0600 after writing, since
-        the mode passed to write_bytes is still subject to the process umask.
+        The default is 0600 because most callers write into the user's home
+        directory, and those files can carry secrets: Juju cloud credentials, a
+        kubeconfig, or the cached runtime config, which holds the image registry
+        password when one is configured. Files that other users must read, such
+        as apt sources, pass a wider mode. The file is chmod'd after writing,
+        since the mode passed to write_bytes is still subject to the process umask.
         """
         filepath.write_bytes(contents)
-        filepath.chmod(0o600)
+        filepath.chmod(mode)
         logger.debug("Wrote file", path=str(filepath))
 
     async def mkdir_all(self, dirpath: Path) -> None:

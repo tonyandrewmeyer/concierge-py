@@ -5,17 +5,26 @@ import shutil
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import yaml
+
 from concierge.core.logging import get_logger
 from concierge.packages.deb_handler import DebHandler
 from concierge.packages.snap_handler import SnapHandler
 from concierge.providers.base import default_controller_name
-from concierge.providers.registry import build_hosts_toml
+from concierge.providers.registry import (
+    build_hosts_toml,
+    has_registry_auth,
+    registry_auth_configs,
+    remove_registry_mirrors,
+    validate_registries,
+    write_registry_mirrors,
+)
 from concierge.system.command import Command, CommandError
 from concierge.system.helpers import run_with_retries, write_home_file
 from concierge.system.models import Snap
 
 if TYPE_CHECKING:
-    from concierge.config.models import ConciergeConfig
+    from concierge.config.models import ConciergeConfig, RegistryConfig
     from concierge.system.worker import Worker
 
 logger = get_logger(__name__)
@@ -23,6 +32,13 @@ logger = get_logger(__name__)
 # The default channel from which K8s is installed, if it is not already installed.
 # This is the latest Canonical Kubernetes LTS release.
 DEFAULT_K8S_CHANNEL = "1.32-classic/stable"
+
+# This is under the snap's common directory so that a strictly confined k8s can
+# read it too. It is removed as soon as bootstrap has run, because it holds the
+# registry credentials.
+K8S_BOOTSTRAP_CONFIG_PATH = Path("/var/snap/k8s/common/concierge-bootstrap.yaml")
+
+K8S_HOSTS_DIR = Path("/etc/containerd/hosts.d")
 
 
 class K8s:
@@ -46,6 +62,7 @@ class K8s:
         self._bootstrap_constraints = config.providers.k8s.bootstrap_constraints
         self.features = config.providers.k8s.features
         self._image_registry = config.providers.k8s.image_registry
+        self._image_registries = config.providers.k8s.image_registries
         self._skip_snap_refresh = config.overrides.skip_snap_refresh
 
         # The requested channel, with precedence: override > config. Without
@@ -73,6 +90,7 @@ class K8s:
         await self._install()
         await self._deconflict_firewall()
         await self._configure_image_registry()
+        await self._configure_image_registries()
         await self._init()
         await self._configure_features()
         await self._setup_kubectl()
@@ -92,6 +110,7 @@ class K8s:
         await self.system.remove_path(self.system.home_dir() / ".kube")
 
         await self._restore_image_registry()
+        await self._restore_image_registries()
 
         # Restore containerd if we stopped it during prepare
         await self._restore_containerd()
@@ -187,12 +206,50 @@ class K8s:
         # must be left alone for concierge to be idempotent.
         if await self._needs_bootstrap():
             await self._handle_existing_containerd()
-            cmd = Command(executable="k8s", args=["bootstrap"])
-            await run_with_retries(self.system, cmd, 5 * 60 * 1000)  # 5 minutes in ms
+            await self._bootstrap_cluster()
+        elif has_registry_auth(self._image_registries):
+            # k8s only takes extra containerd config at bootstrap (or join), so
+            # credentials can't be changed on a cluster that already exists.
+            logger.warning(
+                "K8s is already bootstrapped; image-registries credentials are only applied "
+                "at bootstrap, so any changes since then are not applied"
+            )
 
         # Wait for cluster to be ready
         cmd = Command(executable="k8s", args=["status", "--wait-ready", "--timeout", "270s"])
         await run_with_retries(self.system, cmd, 5 * 60 * 1000)  # 5 minutes in ms
+
+    async def _bootstrap_cluster(self) -> None:
+        """Run `k8s bootstrap`, passing any image-registries credentials in a config file.
+
+        A config file replaces k8s's default bootstrap config, so it also enables the
+        features that a plain bootstrap does.
+        """
+        if not has_registry_auth(self._image_registries):
+            cmd = Command(executable="k8s", args=["bootstrap"])
+            await run_with_retries(self.system, cmd, 5 * 60 * 1000)  # 5 minutes in ms
+            return
+
+        contents = build_k8s_bootstrap_config(self._image_registries)
+        await self.system.write_file(K8S_BOOTSTRAP_CONFIG_PATH, contents)
+        try:
+            cmd = Command(
+                executable="k8s", args=["bootstrap", "--file", str(K8S_BOOTSTRAP_CONFIG_PATH)]
+            )
+            await run_with_retries(self.system, cmd, 5 * 60 * 1000)  # 5 minutes in ms
+        finally:
+            await self._remove_bootstrap_config()
+
+    async def _remove_bootstrap_config(self) -> None:
+        """Remove the bootstrap config file, which holds registry credentials."""
+        try:
+            await self.system.remove_path(K8S_BOOTSTRAP_CONFIG_PATH)
+        except Exception as e:
+            logger.warning(
+                "Failed to remove bootstrap config",
+                path=str(K8S_BOOTSTRAP_CONFIG_PATH),
+                error=str(e),
+            )
 
     async def _needs_bootstrap(self) -> bool:
         """Check if the cluster needs to be bootstrapped.
@@ -322,6 +379,29 @@ class K8s:
                 error=str(e),
             )
 
+    async def _configure_image_registries(self) -> None:
+        """Validate the image-registries entries and write a hosts.toml for each mirror.
+
+        Credentials are applied at bootstrap, in `_bootstrap_cluster`.
+        """
+        if not self._image_registries:
+            return
+
+        validate_registries(self._image_registries, self._image_registry)
+        await write_registry_mirrors(self.system, K8S_HOSTS_DIR, self._image_registries)
+
+    async def _restore_image_registries(self) -> None:
+        """Remove the image-registries mirror directories and the bootstrap config.
+
+        The bootstrap config is normally removed straight after bootstrap, but an
+        interrupted run could leave it behind. The k8s snap's remove hook deletes the
+        credentials that bootstrap copied into containerd's config.toml.
+        """
+        await remove_registry_mirrors(self.system, K8S_HOSTS_DIR, self._image_registries)
+
+        if has_registry_auth(self._image_registries):
+            await self._remove_bootstrap_config()
+
     async def _restore_containerd(self) -> None:
         """Restore containerd service if it was stopped during prepare."""
         # Check if containerd service exists
@@ -340,3 +420,25 @@ class K8s:
             logger.debug("Successfully restarted containerd service")
         except CommandError as e:
             logger.warning("Failed to restart containerd service", error=str(e))
+
+
+def build_k8s_bootstrap_config(registries: list[RegistryConfig]) -> bytes:
+    """Build a `k8s bootstrap --file` config that adds containerd registry credentials.
+
+    The config also enables the same features as a plain `k8s bootstrap`, because a
+    config file replaces the defaults.
+    """
+    # Each feature gets its own mapping, because PyYAML writes a mapping that is
+    # shared as an anchor and aliases, which k8s may not accept.
+    features = ("network", "dns", "gateway", "local-storage")
+    bootstrap_config = {
+        "cluster-config": {feature: {"enabled": True} for feature in features},
+        "extra-node-containerd-config": {
+            "plugins": {
+                "io.containerd.grpc.v1.cri": {
+                    "registry": {"configs": registry_auth_configs(registries)},
+                },
+            },
+        },
+    }
+    return yaml.safe_dump(bootstrap_config, sort_keys=True).encode()

@@ -43,7 +43,7 @@ All changes have been ported. See branches below for PRs.
 | [#71](https://github.com/tonyandrewmeyer/concierge-py/pull/71) | `test/spread-uv-lock-before-charmcraft-pack` | `6ea98ec` | Run `uv lock` before packing the `charmcraft init` template in the spread test |
 | [#72](https://github.com/tonyandrewmeyer/concierge-py/pull/72) | `feat/host-apt-repositories` | `dcf5463` | Support third-party apt repositories in the host block (draft: large) |
 | [#73](https://github.com/tonyandrewmeyer/concierge-py/pull/73) | `feat/multiple-image-registries` | `30303cf` | Allow several image registries, each with a mirror or credentials (draft: large) |
-| [#75](https://github.com/tonyandrewmeyer/concierge-py/pull/75) | `fix/microk8s-metallb-rbac` | `914a1bc` | Patch MetalLB RBAC on MicroK8s 1.36 and make its range configurable (draft: large) |
+| [#75](https://github.com/tonyandrewmeyer/concierge-py/pull/75) | `fix/microk8s-metallb-rbac` | `914a1bc` | Patch MetalLB RBAC on MicroK8s 1.36 and make its range configurable (large) |
 
 ### Previously Merged
 
