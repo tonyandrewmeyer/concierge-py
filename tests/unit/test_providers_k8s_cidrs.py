@@ -404,6 +404,21 @@ class TestK8sPrepareChecksServiceCIDRFamily:
         k8s._install.assert_not_awaited()
 
     @pytest.mark.asyncio
+    async def test_runs_before_k8s_is_installed(self) -> None:
+        k8s, worker, _ = _k8s(service_cidr="fd98::/108")
+        run = worker.run.side_effect
+
+        async def run_without_k8s(cmd: Command) -> bytes:
+            if cmd.executable == "k8s":
+                raise CommandError("k8s status", 127, "/bin/bash: line 1: k8s: command not found")
+            return await run(cmd)
+
+        worker.run = AsyncMock(side_effect=run_without_k8s)
+
+        with pytest.raises(ValueError, match="must start with an IPv4 CIDR"):
+            await k8s._check_service_cidr_family()
+
+    @pytest.mark.asyncio
     async def test_skipped_when_already_bootstrapped(self) -> None:
         k8s, _, commands = _k8s(service_cidr="fd98::/108")
         k8s._needs_bootstrap = AsyncMock(return_value=False)  # type: ignore[method-assign]

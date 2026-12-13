@@ -48,6 +48,8 @@ K8S_BOOTSTRAP_CONFIG_PATH = Path("/var/snap/k8s/common/concierge-bootstrap.yaml"
 
 K8S_HOSTS_DIR = Path("/etc/containerd/hosts.d")
 
+_COMMAND_NOT_FOUND = 127
+
 
 class K8s:
     """Kubernetes provider for Juju.
@@ -327,6 +329,10 @@ class K8s:
             await self.system.run(cmd)
             return False
         except CommandError as e:
+            # The shell exits 127 when k8s isn't installed yet, as it isn't when prepare
+            # checks the service CIDR before installing anything.
+            if e.returncode == _COMMAND_NOT_FOUND:
+                return True
             if "The node is not part of a Kubernetes cluster" in e.output:
                 return True
             # Other errors should be re-raised
