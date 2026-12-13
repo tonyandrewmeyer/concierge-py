@@ -2,7 +2,7 @@
 
 This file tracks synchronization status with [canonical/concierge](https://github.com/canonical/concierge) (the Go implementation).
 
-**Last sync check:** 2026-12-06
+**Last sync check:** 2026-12-13
 **Baseline:** concierge-py created 2024-10-10, syncing changes after that date
 
 ## Pending Changes
@@ -44,6 +44,11 @@ All changes have been ported. See branches below for PRs.
 | [#72](https://github.com/tonyandrewmeyer/concierge-py/pull/72) | `feat/host-apt-repositories` | `dcf5463` | Support third-party apt repositories in the host block (draft: large) |
 | [#73](https://github.com/tonyandrewmeyer/concierge-py/pull/73) | `feat/multiple-image-registries` | `30303cf` | Allow several image registries, each with a mirror or credentials (draft: large) |
 | [#75](https://github.com/tonyandrewmeyer/concierge-py/pull/75) | `fix/microk8s-metallb-rbac` | `914a1bc` | Patch MetalLB RBAC on MicroK8s 1.36 and make its range configurable (large) |
+| [#79](https://github.com/tonyandrewmeyer/concierge-py/pull/79) | `fix/juju-client-ssh-key-before-parallel-bootstrap` | `8e557f1` | Create the Juju client SSH key before bootstrapping in parallel |
+| [#80](https://github.com/tonyandrewmeyer/concierge-py/pull/80) | `feat/log-apt-package-version` | `45a473b` | Log the version of installed apt packages |
+| [#81](https://github.com/tonyandrewmeyer/concierge-py/pull/81) | `fix/microk8s-default-channel-current-kernels` | `3d81ad9` | Pin MicroK8s to a channel that starts on current kernels |
+| [#82](https://github.com/tonyandrewmeyer/concierge-py/pull/82) | `feat/ppa-deb822-sources` | `bae81ab` | Write PPAs as deb822 sources files |
+| [#83](https://github.com/tonyandrewmeyer/concierge-py/pull/83) | `feat/k8s-pod-service-cidrs` | `e65cce4` | Set the k8s pod and service CIDRs, avoiding the host's networks (draft: large) |
 
 ### Previously Merged
 
