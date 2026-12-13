@@ -38,9 +38,18 @@ MICROK8S_REGISTRIES_BEGIN = (
 )
 MICROK8S_REGISTRIES_END = "# END concierge image-registries"
 
-# The channel from which MicroK8s is installed, if it is not already installed
-# and the latest strict version cannot be determined.
-DEFAULT_MICROK8S_CHANNEL = "1.32-strict/stable"
+# The fallback for when the latest strict channel cannot be determined:
+# compute_default_channel asks snapd first, and only uses this when there is no
+# snapd, the store can't be reached, or no strict stable channel is listed. What
+# matters here is the floor, not the exact version.
+#
+# Do not move it below 1.34. The containerd AppArmor profile in older strict
+# channels has no network rules. On a kernel that mediates networking, such as
+# the GitHub runners' 6.17 kernel, containers are denied from opening sockets
+# (canonical/microk8s#5394). On a kernel with network_v9 mediation, such as
+# 26.04's 7.0 kernel, the profile doesn't load at all, so containerd never
+# starts. On 26.04, 1.31, 1.32 and 1.33 fail, and 1.34 and 1.36 pass.
+DEFAULT_MICROK8S_CHANNEL = "1.36-strict/stable"
 
 # The example range from MicroK8s' own metallb addon prompt. Clients on the
 # same machine (and pods) reach a LoadBalancer address in it without it
@@ -87,7 +96,9 @@ def _kubectl(*args: str, read_only: bool = False) -> Command:
 async def compute_default_channel(system: Worker) -> str:
     """Compute the default MicroK8s channel.
 
-    Prefers strict variants, sorted descending by version.
+    Prefers strict variants: takes the first strict stable channel from the list, which
+    snap_channels sorts newest first. If there is no such channel, or the list cannot be
+    retrieved, falls back to DEFAULT_MICROK8S_CHANNEL.
 
     Args:
         system: System worker

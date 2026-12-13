@@ -9,15 +9,15 @@ execute: |
 
   list="$(snap list microk8s)"
   echo $list | MATCH microk8s
-  echo $list | MATCH 1.36-strict/stable
+  echo $list | MATCH "$(yq '.providers.microk8s.channel' < concierge.yaml)"
 
   list="$(snap list)"
   echo $list | MATCH juju
   echo $list | MATCH kubectl
 
-  sudo microk8s status --format yaml | yq '.addons[] | select(.name=="hostpath-storage") | .status'
-  sudo microk8s status --format yaml | yq '.addons[] | select(.name=="dns") | .status'
-  sudo microk8s status --format yaml | yq '.addons[] | select(.name=="metallb") | .status'
+  sudo microk8s status --format yaml | yq '.addons[] | select(.name=="hostpath-storage") | .status' | MATCH '^enabled$'
+  sudo microk8s status --format yaml | yq '.addons[] | select(.name=="dns") | .status' | MATCH '^enabled$'
+  sudo microk8s status --format yaml | yq '.addons[] | select(.name=="metallb") | .status' | MATCH '^enabled$'
 
   kubectl config current-context | MATCH "microk8s"
 

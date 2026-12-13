@@ -12,7 +12,11 @@ from concierge.config.models import (
     MicroK8sConfig,
     ProviderConfig,
 )
-from concierge.providers.microk8s import MicroK8s, compute_default_channel
+from concierge.providers.microk8s import (
+    DEFAULT_MICROK8S_CHANNEL,
+    MicroK8s,
+    compute_default_channel,
+)
 from concierge.system.models import InstalledSnapInfo, SnapInfo
 
 
@@ -223,3 +227,35 @@ class TestMicroK8sChannel:
         assert ["refresh", "microk8s", "--channel", "1.32-strict/stable"] in _snap_args(worker)
         assert microk8s.channel == "1.32-strict/stable"
         assert microk8s.group_name() == "snap_microk8s"
+
+
+class TestComputeDefaultChannel:
+    """The fallback channel must be one that runs a workload on current kernels."""
+
+    @pytest.mark.asyncio
+    async def test_prefers_first_strict_stable_channel(self) -> None:
+        worker = MagicMock()
+        worker.snap_channels = AsyncMock(
+            return_value=["1.36/stable", "1.36-strict/stable", "1.35-strict/stable"]
+        )
+        assert await compute_default_channel(worker) == "1.36-strict/stable"
+
+    @pytest.mark.asyncio
+    async def test_falls_back_when_channels_cannot_be_listed(self) -> None:
+        worker = MagicMock()
+        worker.snap_channels = AsyncMock(side_effect=RuntimeError("no snapd"))
+        assert await compute_default_channel(worker) == DEFAULT_MICROK8S_CHANNEL
+
+    @pytest.mark.asyncio
+    async def test_falls_back_when_no_strict_stable_channel(self) -> None:
+        worker = MagicMock()
+        worker.snap_channels = AsyncMock(return_value=["1.36/stable", "1.36-strict/edge"])
+        assert await compute_default_channel(worker) == DEFAULT_MICROK8S_CHANNEL
+
+    def test_fallback_is_not_below_1_34(self) -> None:
+        # Strict channels before 1.34 can't run containers on kernels that mediate
+        # AppArmor networking (canonical/microk8s#5394).
+        track = DEFAULT_MICROK8S_CHANNEL.split("-strict/")[0]
+        major, minor = (int(part) for part in track.split("."))
+        assert DEFAULT_MICROK8S_CHANNEL.endswith("-strict/stable")
+        assert (major, minor) >= (1, 34)
