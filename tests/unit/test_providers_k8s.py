@@ -45,7 +45,7 @@ def _make_k8s_for_restore(
 def _make_k8s(*, needs_bootstrap: bool) -> tuple[K8s, AsyncMock, AsyncMock]:
     """Construct a K8s provider with mocked worker and bootstrap check."""
     worker = MagicMock()
-    worker.run = AsyncMock()
+    worker.run = AsyncMock(return_value=b"")
     worker.run_with_retries = AsyncMock()
     worker.run_exclusive = AsyncMock()
     worker.write_home_file = AsyncMock()

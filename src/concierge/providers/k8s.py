@@ -11,6 +11,12 @@ from concierge.core.logging import get_logger
 from concierge.packages.deb_handler import DebHandler
 from concierge.packages.snap_handler import SnapHandler
 from concierge.providers.base import default_controller_name
+from concierge.providers.k8s_cidrs import (
+    check_service_cidr_family,
+    cluster_cidrs,
+    host_address,
+    host_ipv4_routes,
+)
 from concierge.providers.registry import (
     build_hosts_toml,
     has_registry_auth,
@@ -33,12 +39,16 @@ logger = get_logger(__name__)
 # This is the latest Canonical Kubernetes LTS release.
 DEFAULT_K8S_CHANNEL = "1.32-classic/stable"
 
-# This is under the snap's common directory so that a strictly confined k8s can
-# read it too. It is removed as soon as bootstrap has run, because it holds the
-# registry credentials.
+# Written when there are registry credentials, or pod or service CIDRs to set
+# (configured, or picked to avoid the host's networks). This is under the snap's
+# common directory so that a strictly confined k8s can read it too. It is removed
+# once bootstrap has run, and again on restore in case a run was interrupted,
+# because it can hold the registry credentials.
 K8S_BOOTSTRAP_CONFIG_PATH = Path("/var/snap/k8s/common/concierge-bootstrap.yaml")
 
 K8S_HOSTS_DIR = Path("/etc/containerd/hosts.d")
+
+_COMMAND_NOT_FOUND = 127
 
 
 class K8s:
@@ -61,6 +71,9 @@ class K8s:
         self._model_defaults = config.providers.k8s.model_defaults
         self._bootstrap_constraints = config.providers.k8s.bootstrap_constraints
         self.features = config.providers.k8s.features
+        # Only applied when concierge bootstraps the cluster; empty means k8s's default.
+        self.pod_cidr = config.providers.k8s.pod_cidr
+        self.service_cidr = config.providers.k8s.service_cidr
         self._image_registry = config.providers.k8s.image_registry
         self._image_registries = config.providers.k8s.image_registries
         self._skip_snap_refresh = config.overrides.skip_snap_refresh
@@ -87,6 +100,7 @@ class K8s:
         Raises:
             Exception: If preparation fails
         """
+        await self._check_service_cidr_family()
         await self._install()
         await self._deconflict_firewall()
         await self._configure_image_registry()
@@ -111,6 +125,10 @@ class K8s:
 
         await self._restore_image_registry()
         await self._restore_image_registries()
+
+        # Bootstrap removes this itself, but an interrupted run can leave it behind.
+        # Whether a run wrote it depends on the routes at the time, so always try.
+        await self._remove_bootstrap_config()
 
         # Restore containerd if we stopped it during prepare
         await self._restore_containerd()
@@ -207,30 +225,40 @@ class K8s:
         if await self._needs_bootstrap():
             await self._handle_existing_containerd()
             await self._bootstrap_cluster()
-        elif has_registry_auth(self._image_registries):
-            # k8s only takes extra containerd config at bootstrap (or join), so
-            # credentials can't be changed on a cluster that already exists.
-            logger.warning(
-                "K8s is already bootstrapped; image-registries credentials are only applied "
-                "at bootstrap, so any changes since then are not applied"
-            )
+        else:
+            # k8s only takes extra containerd config and the cluster's CIDRs at
+            # bootstrap (or join), so they can't be changed on a cluster that
+            # already exists.
+            if has_registry_auth(self._image_registries):
+                logger.warning(
+                    "K8s is already bootstrapped; image-registries credentials are only "
+                    "applied at bootstrap, so any changes since then are not applied"
+                )
+            if self.pod_cidr or self.service_cidr:
+                logger.warning(
+                    "K8s is already bootstrapped; pod-cidr and service-cidr are only applied "
+                    "at bootstrap, so the cluster keeps the ranges it has",
+                    **{"pod-cidr": self.pod_cidr, "service-cidr": self.service_cidr},
+                )
 
         # Wait for cluster to be ready
         cmd = Command(executable="k8s", args=["status", "--wait-ready", "--timeout", "270s"])
         await run_with_retries(self.system, cmd, 5 * 60 * 1000)  # 5 minutes in ms
 
     async def _bootstrap_cluster(self) -> None:
-        """Run `k8s bootstrap`, passing any image-registries credentials in a config file.
+        """Run `k8s bootstrap`, passing credentials and CIDRs in a config file if needed.
 
         A config file replaces k8s's default bootstrap config, so it also enables the
-        features that a plain bootstrap does.
+        features that a plain bootstrap does. The CIDRs are the configured ones, or
+        replacements for k8s's defaults if those overlap the host's networks.
         """
-        if not has_registry_auth(self._image_registries):
+        pod_cidr, service_cidr = await self._cluster_cidrs()
+        if not (has_registry_auth(self._image_registries) or pod_cidr or service_cidr):
             cmd = Command(executable="k8s", args=["bootstrap"])
             await run_with_retries(self.system, cmd, 5 * 60 * 1000)  # 5 minutes in ms
             return
 
-        contents = build_k8s_bootstrap_config(self._image_registries)
+        contents = build_k8s_bootstrap_config(self._image_registries, pod_cidr, service_cidr)
         await self.system.write_file(K8S_BOOTSTRAP_CONFIG_PATH, contents)
         try:
             cmd = Command(
@@ -240,8 +268,44 @@ class K8s:
         finally:
             await self._remove_bootstrap_config()
 
+    async def _cluster_cidrs(self) -> tuple[str, str]:
+        """Get the pod and service CIDRs to bootstrap with, avoiding the host's networks."""
+        try:
+            routes = await host_ipv4_routes(self.system)
+        except (CommandError, ValueError) as e:
+            # Carry on without routes, so that an unset range still avoids the other one.
+            logger.warning(
+                "Failed to read the host's routes; not checking the K8s pod and service "
+                "CIDRs against them",
+                error=str(e),
+            )
+            routes = []
+        return cluster_cidrs(self.pod_cidr, self.service_cidr, routes)
+
+    async def _check_service_cidr_family(self) -> None:
+        """Check that the service CIDR is the same IP version as the node's address.
+
+        This depends on the host, so it isn't a plan validator: those also run on
+        restore, which a change to the host's network shouldn't block.
+
+        Raises:
+            ValueError: If the IP versions differ
+        """
+        if not self.service_cidr or not await self._needs_bootstrap():
+            return
+
+        try:
+            address = await host_address(self.system)
+        except (CommandError, ValueError) as e:
+            logger.warning(
+                "Failed to read the host's address; not checking the K8s service-cidr against it",
+                error=str(e),
+            )
+            return
+        check_service_cidr_family(self.service_cidr, address)
+
     async def _remove_bootstrap_config(self) -> None:
-        """Remove the bootstrap config file, which holds registry credentials."""
+        """Remove the bootstrap config file, which can hold registry credentials."""
         try:
             await self.system.remove_path(K8S_BOOTSTRAP_CONFIG_PATH)
         except Exception as e:
@@ -265,6 +329,10 @@ class K8s:
             await self.system.run(cmd)
             return False
         except CommandError as e:
+            # The shell exits 127 when k8s isn't installed yet, as it isn't when prepare
+            # checks the service CIDR before installing anything.
+            if e.returncode == _COMMAND_NOT_FOUND:
+                return True
             if "The node is not part of a Kubernetes cluster" in e.output:
                 return True
             # Other errors should be re-raised
@@ -391,16 +459,12 @@ class K8s:
         await write_registry_mirrors(self.system, K8S_HOSTS_DIR, self._image_registries)
 
     async def _restore_image_registries(self) -> None:
-        """Remove the image-registries mirror directories and the bootstrap config.
+        """Remove the image-registries mirror directories.
 
-        The bootstrap config is normally removed straight after bootstrap, but an
-        interrupted run could leave it behind. The k8s snap's remove hook deletes the
-        credentials that bootstrap copied into containerd's config.toml.
+        The k8s snap's remove hook deletes the credentials that bootstrap copied into
+        containerd's config.toml.
         """
         await remove_registry_mirrors(self.system, K8S_HOSTS_DIR, self._image_registries)
-
-        if has_registry_auth(self._image_registries):
-            await self._remove_bootstrap_config()
 
     async def _restore_containerd(self) -> None:
         """Restore containerd service if it was stopped during prepare."""
@@ -422,23 +486,31 @@ class K8s:
             logger.warning("Failed to restart containerd service", error=str(e))
 
 
-def build_k8s_bootstrap_config(registries: list[RegistryConfig]) -> bytes:
-    """Build a `k8s bootstrap --file` config that adds containerd registry credentials.
+def build_k8s_bootstrap_config(
+    registries: list[RegistryConfig], pod_cidr: str = "", service_cidr: str = ""
+) -> bytes:
+    """Build a `k8s bootstrap --file` config.
 
-    The config also enables the same features as a plain `k8s bootstrap`, because a
-    config file replaces the defaults.
+    The config enables the same features as a plain `k8s bootstrap`, because a config
+    file replaces the defaults, adds any containerd registry credentials, and sets the
+    pod and service CIDRs if given.
     """
     # Each feature gets its own mapping, because PyYAML writes a mapping that is
     # shared as an anchor and aliases, which k8s may not accept.
     features = ("network", "dns", "gateway", "local-storage")
-    bootstrap_config = {
+    bootstrap_config: dict[str, Any] = {
         "cluster-config": {feature: {"enabled": True} for feature in features},
-        "extra-node-containerd-config": {
+    }
+    if has_registry_auth(registries):
+        bootstrap_config["extra-node-containerd-config"] = {
             "plugins": {
                 "io.containerd.grpc.v1.cri": {
                     "registry": {"configs": registry_auth_configs(registries)},
                 },
             },
-        },
-    }
+        }
+    if pod_cidr:
+        bootstrap_config["pod-cidr"] = pod_cidr
+    if service_cidr:
+        bootstrap_config["service-cidr"] = service_cidr
     return yaml.safe_dump(bootstrap_config, sort_keys=True).encode()
