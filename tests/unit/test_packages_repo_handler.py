@@ -290,6 +290,7 @@ class TestPlanRepositories:
                         "Dpkg::Options::=--force-confold",
                         "terraform",
                     ],
+                    ["dpkg-query", "--show", "--showformat=${Version}\\n", "terraform"],
                 ],
             ),
             (
