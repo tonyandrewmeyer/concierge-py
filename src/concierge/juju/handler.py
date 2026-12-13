@@ -16,6 +16,7 @@ from concierge.juju.credentials import build_credentials_yaml
 from concierge.packages.snap_handler import SnapHandler
 from concierge.providers.base import default_controller_name, is_local_cloud
 from concierge.system.command import Command, CommandError
+from concierge.system.dryrun import is_dry_run
 from concierge.system.helpers import mk_home_subdir, run_with_retries, write_home_file
 from concierge.system.models import Snap
 from concierge.system.retry import retry_with_backoff
@@ -197,8 +198,41 @@ class JujuHandler:
             Exception: If bootstrap fails
         """
         # Bootstrap all providers concurrently
+        if any(provider.bootstrap() for provider in self.providers):
+            await self._create_client_ssh_key()
+
         tasks = [self._bootstrap_provider(provider) for provider in self.providers]
         await asyncio.gather(*tasks)
+
+    async def _create_client_ssh_key(self) -> None:
+        """Make Juju create the client's SSH key pair, if there isn't one yet.
+
+        Any Juju command creates the pair when it is missing, and two Juju 4 commands that do
+        so at the same time can leave a private key that doesn't match the public key, which
+        breaks bootstrapping on machine clouds. Running one command before the providers are
+        bootstrapped in parallel means the pair already exists when they start.
+
+        Raises:
+            RuntimeError: If the command fails
+        """
+        # A dry run still runs the read-only show-controller checks in parallel, which can
+        # create the pair too, so this must run first there as well.
+        cmd = Command(
+            executable="juju",
+            args=["version"],
+            user=self.system.username(),
+            read_only=True,
+        )
+        try:
+            await self.system.run(cmd)
+        except CommandError as e:
+            # In a dry run Juju may not have been installed, since the install was only printed.
+            if is_dry_run(self.system):
+                logger.debug("Skipped creating the Juju client SSH key", error=str(e))
+                return
+            raise RuntimeError(
+                f"failed to run 'juju version' to create the client SSH key: {e}"
+            ) from e
 
     async def _bootstrap_provider(self, provider: Provider) -> None:
         """Bootstrap Juju on a specific provider.
