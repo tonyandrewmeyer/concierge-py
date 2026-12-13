@@ -267,6 +267,9 @@ class K8sConfig(_ConfigBase):
     controller_name: str = field(default="", metadata=_alias("controller-name"))
     channel: str = ""
     features: dict[str, dict[str, str]] = field(default_factory=dict)
+    # Passed to `k8s bootstrap`; empty means k8s's default.
+    pod_cidr: str = field(default="", metadata=_alias("pod-cidr"))
+    service_cidr: str = field(default="", metadata=_alias("service-cidr"))
     image_registry: ImageRegistryConfig = field(
         default_factory=ImageRegistryConfig, metadata=_alias("image-registry")
     )

@@ -11,6 +11,7 @@ from concierge.packages.deb_handler import DebHandler
 from concierge.packages.repo_handler import RepoHandler, validate_repository
 from concierge.packages.snap_handler import SnapHandler
 from concierge.providers.factory import SUPPORTED_PROVIDERS, create_provider
+from concierge.providers.k8s_cidrs import validate_k8s_cidrs
 from concierge.system.models import Snap
 
 if TYPE_CHECKING:
@@ -148,6 +149,22 @@ def _validate_metallb_ip_range(plan: Plan) -> None:
                     f"invalid MetalLB IP range {ip_range!r}: {item!r} is not a range "
                     "(<start>-<end>) or a CIDR"
                 )
+
+
+def _validate_k8s_cidrs(plan: Plan) -> None:
+    """Check the k8s pod and service CIDRs before anything is installed.
+
+    `k8s bootstrap` rejects bad values too, but only after the snap is installed, and
+    concierge retries bootstrap for five minutes first.
+
+    Raises:
+        ValueError: If a CIDR is invalid, or the two overlap
+    """
+    if not any(provider.name() == "k8s" for provider in plan.providers):
+        return
+
+    k8s = plan.config.providers.k8s
+    validate_k8s_cidrs(k8s.pod_cidr, k8s.service_cidr)
 
 
 def _validate_repositories(plan: Plan) -> None:
@@ -293,4 +310,5 @@ class Plan:
         """
         _validate_controller_names(self)
         _validate_metallb_ip_range(self)
+        _validate_k8s_cidrs(self)
         _validate_repositories(self)

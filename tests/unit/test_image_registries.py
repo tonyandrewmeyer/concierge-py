@@ -654,7 +654,7 @@ class TestRestoreSkipsInvalidRegistryNames:
 
         await k8s.restore()
 
-        assert worker.removed == [HOME / ".kube"]
+        assert worker.removed == [HOME / ".kube", K8S_BOOTSTRAP_CONFIG_PATH]
 
     async def test_microk8s(self) -> None:
         microk8s, worker = _microk8s(self.REGISTRIES)
