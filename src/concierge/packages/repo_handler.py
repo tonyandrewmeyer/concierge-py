@@ -1,5 +1,7 @@
 """Handler for adding and removing third-party apt repositories."""
 
+import dataclasses
+import json
 import re
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -7,7 +9,7 @@ from typing import TYPE_CHECKING
 from concierge.core.logging import get_logger
 from concierge.packages.deb_handler import apt_command
 from concierge.system.command import Command, CommandError
-from concierge.system.helpers import run_exclusive, run_with_retries
+from concierge.system.helpers import run_exclusive
 
 if TYPE_CHECKING:
     from concierge.config.models import RepositoryConfig
@@ -16,12 +18,6 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 SOURCES_DIR = Path("/etc/apt/sources.list.d")
-
-# Commands that use the network are retried, because they can fail on a freshly
-# booted machine before DNS is up. Launchpad often takes tens of seconds to answer
-# add-apt-repository, so PPAs get a longer retry window than key downloads.
-_KEY_RETRY_MS = 60 * 1000
-_PPA_RETRY_MS = 5 * 60 * 1000
 
 # Repository names end up in a file name, so they must not be able to escape SOURCES_DIR.
 _VALID_REPO_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
@@ -124,32 +120,70 @@ class RepoHandler:
             RuntimeError: If a repository cannot be removed
         """
         for name in sorted(self.repos):
+            # Only Concierge's own file is removed, so a PPA set up before prepare stays.
             try:
-                await self._remove_repo(name, self.repos[name])
+                await self.system.remove_path(sources_path(name))
             except Exception as e:
                 raise RuntimeError(f"failed to remove apt repository '{name}': {e}") from e
             logger.info("Removed apt repository", repository=name)
 
     async def _add_repo(self, name: str, repo: RepositoryConfig) -> None:
         if repo.ppa:
-            await self._run_add_apt_repository(f"ppa:{repo.ppa}")
-            return
+            user, _, ppa = repo.ppa.partition("/")
+            repo = dataclasses.replace(
+                repo,
+                url=f"https://ppa.launchpadcontent.net/{repo.ppa}/ubuntu",
+                # The signing key is only exposed on the devel API.
+                key=(
+                    f"https://api.launchpad.net/devel/~{user}/+archive/ubuntu/{ppa}"
+                    "?ws.op=getSigningKeyData"
+                ),
+                components=["main"],
+            )
 
         path = sources_path(name)
         suite = repo.suite or await self._release_codename()
 
         # Read-only so that dry-run still fetches and validates the key. --proto also
         # applies to redirects, so the key can't be served over plain HTTP. Each attempt
-        # is limited because by default curl waits minutes for an unreachable host.
+        # is limited because by default curl waits minutes for an unreachable host. curl
+        # retries only transient errors, such as DNS not being up yet on a fresh boot, so a
+        # missing key or PPA fails on the first attempt. -S is left out because it would
+        # print each failed attempt's error in front of the key.
         cmd = Command(
             executable="curl",
-            args=["-fsSL", "--proto", "=https", "--max-time", "30", repo.key],
+            args=[
+                "-fsL",
+                "--proto",
+                "=https",
+                "--max-time",
+                "30",
+                "--retry",
+                "10",
+                "--retry-connrefused",
+                "--retry-max-time",
+                "60",
+                repo.key,
+            ],
             read_only=True,
         )
         try:
-            key = (await run_with_retries(self.system, cmd, _KEY_RETRY_MS)).strip()
+            key = await self.system.run(cmd)
         except CommandError as e:
-            raise RuntimeError(f"failed to download signing key: {e}") from e
+            hint = "check that the PPA exists" if repo.ppa else "check its key url"
+            raise RuntimeError(
+                f"failed to download signing key from '{repo.key}', {hint}: {e}"
+            ) from e
+        if repo.ppa:
+            # Launchpad returns the armored key as a JSON string.
+            try:
+                armored = json.loads(key)
+            except ValueError as e:
+                raise RuntimeError(f"unexpected signing key response from Launchpad: {e}") from e
+            if not isinstance(armored, str):
+                raise RuntimeError("unexpected signing key response from Launchpad: not a string")
+            key = armored.encode()
+        key = key.strip()
         if not key.startswith(_PGP_KEY_HEADER):
             raise RuntimeError(
                 f"signing key at '{repo.key}' is not an ASCII-armored PGP public key"
@@ -175,22 +209,24 @@ class RepoHandler:
             await run_exclusive(self.system, cmd)
         except CommandError as e:
             await self.system.remove_path(path)
+            hint = (
+                f"check that the PPA has packages for {suite}"
+                if repo.ppa
+                else "check its url, suite and key"
+            )
+            raise RuntimeError(f"apt cannot use the repository, {hint}: {e}") from e
+
+        # The update above can't see a clash with the host's sources, such as the same url
+        # with another Signed-By. --print-uris parses them all without downloading anything.
+        cmd = apt_command("update", "--print-uris")
+        try:
+            await run_exclusive(self.system, cmd)
+        except CommandError as e:
+            await self.system.remove_path(path)
             raise RuntimeError(
-                f"apt cannot use the repository, check its url, suite and key: {e}"
+                "apt cannot read the host's sources with this repository added, check for a "
+                f"conflicting entry such as the same url with another Signed-By: {e}"
             ) from e
-
-    async def _remove_repo(self, name: str, repo: RepositoryConfig) -> None:
-        if repo.ppa:
-            await self._run_add_apt_repository("-r", f"ppa:{repo.ppa}")
-            return
-        await self.system.remove_path(sources_path(name))
-
-    async def _run_add_apt_repository(self, *args: str) -> None:
-        # The apt cache is not updated here (-n) because the deb handler does that before
-        # installing. The command runs under timeout because launchpadlib has no network
-        # timeout and hangs forever on a stalled connection.
-        cmd = Command(executable="timeout", args=["180", "add-apt-repository", "-y", "-n", *args])
-        await run_with_retries(self.system, cmd, _PPA_RETRY_MS)
 
     async def _release_codename(self) -> str:
         """Return the host's release codename, for example "noble"."""

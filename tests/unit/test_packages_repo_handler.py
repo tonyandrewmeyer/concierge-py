@@ -1,5 +1,6 @@
 """Unit tests for the RepoHandler."""
 
+import json
 from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -12,6 +13,8 @@ from concierge.packages.repo_handler import RepoHandler, validate_repository
 from concierge.system.command import CommandError
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from concierge.system.command import Command
 
 TEST_KEY = (
@@ -25,27 +28,65 @@ HASHICORP = RepositoryConfig(
 )
 DEADSNAKES = RepositoryConfig(ppa="deadsnakes/ppa")
 HASHICORP_SOURCES = Path("/etc/apt/sources.list.d/concierge-hashicorp.sources")
-HASHICORP_UPDATE = [
-    "-y",
-    "update",
-    "--error-on=any",
-    "-o",
-    f"Dir::Etc::sourcelist={HASHICORP_SOURCES}",
-    "-o",
-    "Dir::Etc::sourceparts=-",
-    "-o",
-    "APT::Get::List-Cleanup=0",
+DEADSNAKES_SOURCES = Path("/etc/apt/sources.list.d/concierge-deadsnakes.sources")
+LAUNCHPAD_KEY_URL = (
+    "https://api.launchpad.net/devel/~deadsnakes/+archive/ubuntu/ppa?ws.op=getSigningKeyData"
+)
+CURL = [
+    "curl",
+    "-fsL",
+    "--proto",
+    "=https",
+    "--max-time",
+    "30",
+    "--retry",
+    "10",
+    "--retry-connrefused",
+    "--retry-max-time",
+    "60",
 ]
+PRINT_URIS = ["apt-get", "-y", "update", "--print-uris"]
+SIGNED_BY = (
+    "Signed-By:\n"
+    " -----BEGIN PGP PUBLIC KEY BLOCK-----\n"
+    " .\n"
+    " mQINBGO9\n"
+    " -----END PGP PUBLIC KEY BLOCK-----\n"
+)
+
+
+def _update(path: Path) -> list[str]:
+    return [
+        "-y",
+        "update",
+        "--error-on=any",
+        "-o",
+        f"Dir::Etc::sourcelist={path}",
+        "-o",
+        "Dir::Etc::sourceparts=-",
+        "-o",
+        "APT::Get::List-Cleanup=0",
+    ]
+
+
+HASHICORP_UPDATE = _update(HASHICORP_SOURCES)
 
 
 def _make_worker(
-    key: bytes = TEST_KEY, update_error: Exception | None = None
+    key: bytes = TEST_KEY,
+    update_error: Exception | None = None,
+    fail: Callable[[Command], Exception | None] = lambda _: None,
 ) -> tuple[MagicMock, list[Command]]:
     commands: list[Command] = []
 
     async def run(cmd: Command) -> bytes:
         commands.append(cmd)
+        if (error := fail(cmd)) is not None:
+            raise error
         if cmd.executable == "curl":
+            # Launchpad returns the armored key as a JSON string.
+            if cmd.args[-1] == LAUNCHPAD_KEY_URL:
+                return json.dumps(key.decode()).encode()
             return key
         if cmd.executable == "apt-get" and update_error is not None:
             raise update_error
@@ -73,36 +114,35 @@ class TestRepoHandlerPrepare:
         await RepoHandler(worker, {"hashicorp": HASHICORP, "deadsnakes": DEADSNAKES}).prepare()
 
         assert _argv(commands) == [
-            ["timeout", "180", "add-apt-repository", "-y", "-n", "ppa:deadsnakes/ppa"],
-            [
-                "curl",
-                "-fsSL",
-                "--proto",
-                "=https",
-                "--max-time",
-                "30",
-                "https://apt.releases.hashicorp.com/gpg",
-            ],
+            [*CURL, LAUNCHPAD_KEY_URL],
+            ["apt-get", *_update(DEADSNAKES_SOURCES)],
+            PRINT_URIS,
+            [*CURL, "https://apt.releases.hashicorp.com/gpg"],
             ["apt-get", *HASHICORP_UPDATE],
+            PRINT_URIS,
         ]
-        assert commands[1].read_only
-        assert commands[2].env == ["DEBIAN_FRONTEND=noninteractive", "NEEDRESTART_MODE=a"]
+        assert commands[0].read_only
+        assert commands[3].read_only
+        assert commands[4].env == ["DEBIAN_FRONTEND=noninteractive", "NEEDRESTART_MODE=a"]
 
-        worker.write_file.assert_awaited_once()
-        path, contents = worker.write_file.await_args.args
-        assert path == HASHICORP_SOURCES
-        assert worker.write_file.await_args.kwargs == {"mode": 0o644}
-        assert contents.decode() == (
-            "Types: deb\n"
-            "URIs: https://apt.releases.hashicorp.com\n"
-            "Suites: noble\n"
-            "Components: main\n"
-            "Signed-By:\n"
-            " -----BEGIN PGP PUBLIC KEY BLOCK-----\n"
-            " .\n"
-            " mQINBGO9\n"
-            " -----END PGP PUBLIC KEY BLOCK-----\n"
-        )
+        written = {
+            call.args[0]: call.args[1].decode() for call in worker.write_file.await_args_list
+        }
+        assert all(call.kwargs == {"mode": 0o644} for call in worker.write_file.await_args_list)
+        assert written == {
+            HASHICORP_SOURCES: (
+                "Types: deb\n"
+                "URIs: https://apt.releases.hashicorp.com\n"
+                "Suites: noble\n"
+                "Components: main\n" + SIGNED_BY
+            ),
+            DEADSNAKES_SOURCES: (
+                "Types: deb\n"
+                "URIs: https://ppa.launchpadcontent.net/deadsnakes/ppa/ubuntu\n"
+                "Suites: noble\n"
+                "Components: main\n" + SIGNED_BY
+            ),
+        }
 
     @pytest.mark.asyncio
     async def test_explicit_suite_skips_os_release(self) -> None:
@@ -147,6 +187,69 @@ class TestRepoHandlerPrepare:
         worker.remove_path.assert_awaited_once_with(HASHICORP_SOURCES)
 
     @pytest.mark.asyncio
+    async def test_conflicting_source_is_removed(self) -> None:
+        # apt exits 100 when two sources set different Signed-By values for the same url.
+        worker, _ = _make_worker(
+            fail=lambda cmd: (
+                CommandError("apt-get update --print-uris", 100, "")
+                if "--print-uris" in cmd.args
+                else None
+            )
+        )
+
+        with pytest.raises(RuntimeError, match="check for a conflicting entry"):
+            await RepoHandler(worker, {"deadsnakes": DEADSNAKES}).prepare()
+
+        worker.remove_path.assert_awaited_once_with(DEADSNAKES_SOURCES)
+
+    @pytest.mark.asyncio
+    async def test_ppa_without_release_is_removed(self) -> None:
+        worker, _ = _make_worker(update_error=CommandError("apt-get update", 100, ""))
+
+        with pytest.raises(RuntimeError, match="check that the PPA has packages for noble"):
+            await RepoHandler(worker, {"deadsnakes": DEADSNAKES}).prepare()
+
+        worker.remove_path.assert_awaited_once_with(DEADSNAKES_SOURCES)
+
+    @pytest.mark.asyncio
+    async def test_missing_ppa(self) -> None:
+        # curl retries transient errors itself; a 404 from Launchpad exits 22 at once.
+        worker, commands = _make_worker(
+            fail=lambda cmd: CommandError("curl", 22, "") if cmd.executable == "curl" else None
+        )
+
+        with pytest.raises(RuntimeError, match="check that the PPA exists"):
+            await RepoHandler(worker, {"deadsnakes": DEADSNAKES}).prepare()
+
+        assert _argv(commands) == [[*CURL, LAUNCHPAD_KEY_URL]]
+        worker.write_file.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_missing_key(self) -> None:
+        worker, _ = _make_worker(
+            fail=lambda cmd: CommandError("curl", 22, "") if cmd.executable == "curl" else None
+        )
+
+        with pytest.raises(RuntimeError, match="check its key url"):
+            await RepoHandler(worker, {"hashicorp": HASHICORP}).prepare()
+
+        worker.write_file.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_unexpected_launchpad_response(self) -> None:
+        worker, _ = _make_worker()
+
+        async def run(cmd: Command) -> bytes:
+            return b"<html>" if cmd.executable == "curl" else b""
+
+        worker.run = AsyncMock(side_effect=run)
+
+        with pytest.raises(RuntimeError, match="unexpected signing key response from Launchpad"):
+            await RepoHandler(worker, {"deadsnakes": DEADSNAKES}).prepare()
+
+        worker.write_file.assert_not_awaited()
+
+    @pytest.mark.asyncio
     async def test_key_that_is_not_armored_is_rejected(self) -> None:
         worker, _ = _make_worker(key=b"\x99\x02\x0d")
 
@@ -160,15 +263,17 @@ class TestRepoHandlerRestore:
     """Tests for removing repositories."""
 
     @pytest.mark.asyncio
-    async def test_restore_removes_ppa_and_sources_file(self) -> None:
+    async def test_restore_removes_only_concierge_sources_files(self) -> None:
         worker, commands = _make_worker()
 
         await RepoHandler(worker, {"hashicorp": HASHICORP, "deadsnakes": DEADSNAKES}).restore()
 
-        assert _argv(commands) == [
-            ["timeout", "180", "add-apt-repository", "-y", "-n", "-r", "ppa:deadsnakes/ppa"],
+        # Only Concierge's own files are removed, so a PPA added before prepare stays.
+        assert commands == []
+        assert [call.args[0] for call in worker.remove_path.await_args_list] == [
+            DEADSNAKES_SOURCES,
+            HASHICORP_SOURCES,
         ]
-        worker.remove_path.assert_awaited_once_with(HASHICORP_SOURCES)
 
 
 _VALID = RepositoryConfig(
@@ -278,7 +383,9 @@ class TestPlanRepositories:
             (
                 "prepare",
                 [
-                    ["timeout", "180", "add-apt-repository", "-y", "-n", "ppa:deadsnakes/ppa"],
+                    [*CURL, LAUNCHPAD_KEY_URL],
+                    ["apt-get", *_update(DEADSNAKES_SOURCES)],
+                    PRINT_URIS,
                     ["apt-get", "-y", "update"],
                     [
                         "apt-get",
@@ -297,15 +404,6 @@ class TestPlanRepositories:
                 [
                     ["apt-get", "-y", "remove", "terraform"],
                     ["apt-get", "-y", "autoremove"],
-                    [
-                        "timeout",
-                        "180",
-                        "add-apt-repository",
-                        "-y",
-                        "-n",
-                        "-r",
-                        "ppa:deadsnakes/ppa",
-                    ],
                 ],
             ),
         ],
