@@ -2,7 +2,7 @@
 
 This file tracks synchronization status with [canonical/concierge](https://github.com/canonical/concierge) (the Go implementation).
 
-**Last sync check:** 2026-12-13
+**Last sync check:** 2026-12-20
 **Baseline:** concierge-py created 2024-10-10, syncing changes after that date
 
 ## Pending Changes
@@ -49,6 +49,7 @@ All changes have been ported. See branches below for PRs.
 | [#81](https://github.com/tonyandrewmeyer/concierge-py/pull/81) | `fix/microk8s-default-channel-current-kernels` | `3d81ad9` | Pin MicroK8s to a channel that starts on current kernels |
 | [#82](https://github.com/tonyandrewmeyer/concierge-py/pull/82) | `feat/ppa-deb822-sources` | `bae81ab` | Write PPAs as deb822 sources files |
 | [#83](https://github.com/tonyandrewmeyer/concierge-py/pull/83) | `feat/k8s-pod-service-cidrs` | `e65cce4` | Set the k8s pod and service CIDRs, avoiding the host's networks (draft: large) |
+| [#85](https://github.com/tonyandrewmeyer/concierge-py/pull/85) | `fix/k8s-bootstrap-pre-init-permanent` | `9d01276` | Don't retry k8s bootstrap when its pre-init checks fail |
 
 ### Previously Merged
 
@@ -119,7 +120,7 @@ These changes don't apply to the Python implementation:
 - `c0a08551` - Replace `fatih/color` with stdlib ANSI (Go dependency reduction, no behavioural change)
 - `1d576fa` - Pin `extra-packages` spread test snap channels to `latest/stable` (Go spread integration test only, no unit-test analogue)
 - `5de3283` - Replace viper with Canonical's YAML loader (Python uses Pydantic/PyYAML, not viper)
-- Various Go dependency bumps and GitHub Action version bumps (`43771aa`, `3ee502c`, `defca86`, `9c4a90b`, `cf9537c`, `c549727`, `aeda3bc`, `90530f3`, `ef54599`, `3d81a68`, `1978fec`, `47e975c`, `9997760`, `4ddfab5`, `e1db0f7`, `e1d3560`, `2415af7`, `81a3d92`, `059f929`, `c98a771`, `8dc236c`, `83c8491`, `e84a35e`, `ad72040`, `7827c97`, `79f49c0`, `c36130c`, `65b505d`)
+- Various Go dependency bumps and GitHub Action version bumps (`43771aa`, `3ee502c`, `defca86`, `9c4a90b`, `cf9537c`, `c549727`, `aeda3bc`, `90530f3`, `ef54599`, `3d81a68`, `1978fec`, `47e975c`, `9997760`, `4ddfab5`, `e1db0f7`, `e1d3560`, `2415af7`, `81a3d92`, `059f929`, `c98a771`, `8dc236c`, `83c8491`, `e84a35e`, `ad72040`, `7827c97`, `79f49c0`, `c36130c`, `65b505d`, `a006ec8`)
 - `91d233a` - Initial Sphinx/Diataxis docs site for the Go tool (`docs/` build, `canonical-sphinx` stack, Docs CI workflow) — concierge-py's docs live in the README, not a Sphinx site; no behavioural analogue
 - `f311d29` - Enable Read the Docs publishing for the Go docs site — infrastructure for the Sphinx site added in `91d233a`, not applicable here
 - `74d0c03` - Link to the newly-published Go docs site from README/CONTRIBUTING/SECURITY/goreleaser — links point at Go-specific published docs concierge-py doesn't have
@@ -128,3 +129,5 @@ These changes don't apply to the Python implementation:
 - `d62a760` - Share format/lint and test jobs between push and release Go workflows via reusable `_checks.yaml`, plus an `All tests passed` aggregator — Go toolchain jobs (go fmt, staticcheck, govulncheck, spread matrix); concierge-py's `ci.yaml` has no equivalent split, so needs human review only if a required-check aggregator is wanted
 - `01caaef` - Fix zizmor `ref-version-mismatch` comments and switch to `$/` self-repository reusable-workflow calls in the Go repo's own workflows (`_tests.yaml`, `release.yaml`, `tiobe.yaml`, etc.) — those workflows and pins don't exist in concierge-py
 - `b80b1a0` - Drop the unavailable `rst2html` dependency from the Go repo's Sphinx `docs/requirements.txt` — concierge-py has no Sphinx docs site
+- `a4165f1` - Add a topic index and "How this documentation is organized" section to the Go Sphinx docs homepage — concierge-py has no Sphinx docs site
+- `1c7d483` - README note that PRs are restricted to collaborators during Canonical's end-of-year break — specific to the upstream team's schedule, not concierge-py
