@@ -251,3 +251,23 @@ class TestCommandError:
         assert cmd == "git push"
         assert rc == 128
         assert out == "fatal: error"
+
+
+class TestIsPermanentError:
+    @pytest.mark.parametrize(
+        ("pattern", "output", "expected"),
+        [
+            ("", "pre-init checks failed for node", False),
+            (
+                "pre-init checks failed",
+                "Bootstrap config verification failed: pre-init checks failed for node",
+                True,
+            ),
+            ("pre-init checks failed", "context deadline exceeded", False),
+            ("[", "pre-init checks failed", False),
+        ],
+        ids=["no pattern set", "pattern matches", "pattern does not match", "invalid pattern"],
+    )
+    def test_is_permanent_error(self, pattern: str, output: str, expected: bool) -> None:
+        cmd = Command(executable="k8s", permanent_error=pattern)
+        assert cmd.is_permanent_error(output) is expected

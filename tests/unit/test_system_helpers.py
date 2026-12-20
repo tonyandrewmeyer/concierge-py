@@ -82,6 +82,33 @@ class TestRunWithRetries:
         with pytest.raises(CommandError):
             await run_with_retries(mock_worker, cmd, 1000)
 
+    async def test_permanent_error_is_not_retried(self, mock_worker: MagicMock) -> None:
+        output = "Bootstrap config verification failed: pre-init checks failed for node"
+        cmd = Command(
+            executable="k8s", args=["bootstrap"], permanent_error="pre-init checks failed"
+        )
+        mock_worker.run = AsyncMock(side_effect=CommandError("k8s bootstrap", 1, output))
+
+        with pytest.raises(CommandError) as exc_info:
+            await run_with_retries(mock_worker, cmd, 5000)
+
+        assert mock_worker.run.call_count == 1
+        # The failed attempt's output is kept so the caller can explain it.
+        assert exc_info.value.output == output
+
+    async def test_other_errors_are_retried_with_permanent_pattern(
+        self, mock_worker: MagicMock
+    ) -> None:
+        cmd = Command(
+            executable="k8s", args=["bootstrap"], permanent_error="pre-init checks failed"
+        )
+        mock_worker.run = AsyncMock(
+            side_effect=[CommandError("k8s bootstrap", 1, "context deadline exceeded"), b"ok"]
+        )
+
+        assert await run_with_retries(mock_worker, cmd, 10000) == b"ok"
+        assert mock_worker.run.call_count == 2
+
 
 class TestReadHomeFile:
     async def test_reads_relative_to_home(self, mock_worker: MagicMock) -> None:

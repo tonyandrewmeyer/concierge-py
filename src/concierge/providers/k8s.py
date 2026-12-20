@@ -1,6 +1,7 @@
 """Kubernetes (k8s) provider implementation."""
 
 import asyncio
+import re
 import shutil
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -49,6 +50,51 @@ K8S_BOOTSTRAP_CONFIG_PATH = Path("/var/snap/k8s/common/concierge-bootstrap.yaml"
 K8S_HOSTS_DIR = Path("/etc/containerd/hosts.d")
 
 _COMMAND_NOT_FOUND = 127
+
+
+# Matches the output of `k8s bootstrap` when the snap's pre-init checks fail,
+# which is a permanent failure rather than a transient one.
+PRE_INIT_FAILURE_PATTERN = "pre-init checks failed"
+
+# The name captured is the K8s service that wants the port, never the process
+# that currently holds it: the snap has no idea what that is, and neither do we.
+_PORT_IN_USE = re.compile(r"port (\d+) \(needed by: ([^)]+)\) is already in use")
+
+# A separately installed etcd is the conflict people actually hit.
+_ETCD_PORTS = frozenset({"2379", "2380"})
+
+
+class K8sBootstrapError(CommandError):
+    """A `k8s bootstrap` failure that concierge can explain."""
+
+    def __init__(self, cause: CommandError, message: str) -> None:
+        """Wrap a failed `k8s bootstrap` with an actionable explanation."""
+        super().__init__(cause.command, cause.returncode, cause.output)
+        self.message = message
+
+    def __str__(self) -> str:
+        """Put the explanation ahead of the underlying command failure."""
+        return f"{self.message}: {super().__str__()}"
+
+
+def bootstrap_error(err: CommandError) -> CommandError:
+    """Explain a `k8s bootstrap` failure where possible, returning `err` otherwise."""
+    matches = _PORT_IN_USE.findall(err.output)
+    if not matches:
+        return err
+
+    # "needed by" rather than a bare parenthetical, because `6443 (kube-apiserver)`
+    # in a sentence about other processes reads as a claim that a kube-apiserver
+    # is holding the port, and sends the reader looking for one that isn't there.
+    ports = ", ".join(f"{port} (needed by {service})" for port, service in matches)
+    etcd = any(port in _ETCD_PORTS for port, _ in matches)
+    hint = " (a separately installed etcd is a common cause)" if etcd else ""
+    return K8sBootstrapError(
+        err,
+        f"K8s cannot be bootstrapped because ports it needs are already in use: {ports}. "
+        "Identify the processes holding them with `sudo ss -lntp`, then stop or remove "
+        f"them and run concierge again{hint}",
+    )
 
 
 class K8s:
@@ -254,19 +300,32 @@ class K8s:
         """
         pod_cidr, service_cidr = await self._cluster_cidrs()
         if not (has_registry_auth(self._image_registries) or pod_cidr or service_cidr):
-            cmd = Command(executable="k8s", args=["bootstrap"])
-            await run_with_retries(self.system, cmd, 5 * 60 * 1000)  # 5 minutes in ms
+            await self._run_bootstrap(["bootstrap"])
             return
 
         contents = build_k8s_bootstrap_config(self._image_registries, pod_cidr, service_cidr)
         await self.system.write_file(K8S_BOOTSTRAP_CONFIG_PATH, contents)
         try:
-            cmd = Command(
-                executable="k8s", args=["bootstrap", "--file", str(K8S_BOOTSTRAP_CONFIG_PATH)]
-            )
-            await run_with_retries(self.system, cmd, 5 * 60 * 1000)  # 5 minutes in ms
+            await self._run_bootstrap(["bootstrap", "--file", str(K8S_BOOTSTRAP_CONFIG_PATH)])
         finally:
             await self._remove_bootstrap_config()
+
+    async def _run_bootstrap(self, args: list[str]) -> None:
+        """Run `k8s bootstrap`, giving up straight away if its pre-init checks fail."""
+        # The k8s snap verifies its preconditions before it changes anything on
+        # the machine. Those checks cannot start passing while concierge waits,
+        # so retrying them just repeats the same output for five minutes. Port
+        # availability is the one check that could in principle clear on its
+        # own, but `concierge restore` only returns once snapd has removed the
+        # k8s snap, so a restore followed by a prepare does not need a window.
+        cmd = Command(executable="k8s", args=args, permanent_error=PRE_INIT_FAILURE_PATTERN)
+        try:
+            await run_with_retries(self.system, cmd, 5 * 60 * 1000)  # 5 minutes in ms
+        except CommandError as e:
+            explained = bootstrap_error(e)
+            if explained is e:
+                raise
+            raise explained from e
 
     async def _cluster_cidrs(self) -> tuple[str, str]:
         """Get the pod and service CIDRs to bootstrap with, avoiding the host's networks."""
