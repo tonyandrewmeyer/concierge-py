@@ -1,8 +1,13 @@
 """Command models for system execution."""
 
+import re
 import shlex
 from dataclasses import dataclass, field
 from shutil import which
+
+from concierge.core.logging import get_logger
+
+logger = get_logger(__name__)
 
 
 @dataclass
@@ -18,6 +23,10 @@ class Command:
             for the command. Rendered as assignments immediately preceding the
             executable, which works both for plain shell invocations and for
             commands run via `sudo` (sudo accepts leading `VAR=value` args).
+        permanent_error: A regular expression that, if set, is matched against
+            the output of a failed command. A match means the failure cannot
+            clear on its own (such as a required port being held by an
+            unrelated process), so `run_with_retries` gives up straight away.
     """
 
     executable: str
@@ -26,6 +35,27 @@ class Command:
     group: str = ""
     read_only: bool = False
     env: list[str] = field(default_factory=list)
+    permanent_error: str = ""
+
+    def is_permanent_error(self, output: str) -> bool:
+        """Report whether a failed command's output matches the permanent error pattern.
+
+        An empty or invalid pattern never matches, so a bad pattern degrades to
+        the usual retry behaviour rather than breaking the command.
+        """
+        if not self.permanent_error:
+            return False
+        try:
+            pattern = re.compile(self.permanent_error)
+        except re.error as e:
+            logger.warning(
+                "Invalid regex",
+                field="permanent_error",
+                pattern=self.permanent_error,
+                error=str(e),
+            )
+            return False
+        return pattern.search(output) is not None
 
     @property
     def full_command(self) -> list[str]:
